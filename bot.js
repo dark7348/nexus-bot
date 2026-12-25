@@ -1,5 +1,5 @@
 'use strict';
-const { Client, GatewayIntentBits, ChannelType, EmbedBuilder } = require('discord.js');
+const { REST, Routes, ChannelType, PermissionsBitField } = require('discord.js');
 const { createClient } = require('@supabase/supabase-js');
 
 function required(name) {
@@ -7,18 +7,12 @@ function required(name) {
   if (!v) throw new Error('Variável de ambiente obrigatória ausente: ' + name);
   return v;
 }
-function interval(name, fallback) {
-  const n = Number(process.env[name]);
-  return Number.isFinite(n) && n >= 5000 ? n : fallback;
-}
 
 const CFG = {
   token: required('DISCORD_BOT_TOKEN'),
   guildId: required('GUILD_ID'),
   supabaseUrl: required('SUPABASE_URL'),
   serviceKey: required('SUPABASE_SERVICE_ROLE_KEY'),
-  syncMs: interval('SYNC_INTERVAL_MS', 120000),
-  actionMs: interval('ACTION_INTERVAL_MS', 5000),
   batch: 500
 };
 if (!/^\d{17,20}$/.test(CFG.guildId)) throw new Error('GUILD_ID inválido.');
@@ -26,10 +20,7 @@ if (!/^\d{17,20}$/.test(CFG.guildId)) throw new Error('GUILD_ID inválido.');
 const db = createClient(CFG.supabaseUrl, CFG.serviceKey, {
   auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
 });
-
-const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildPresences]
-});
+const api = new REST({ version: '10' }).setToken(CFG.token);
 
 const CHANNEL_TYPES = new Map([
   [ChannelType.GuildText, 'text'],
@@ -39,20 +30,22 @@ const CHANNEL_TYPES = new Map([
   [ChannelType.GuildForum, 'forum'],
   [ChannelType.GuildCategory, 'category']
 ]);
-
+const SEND_TYPES = new Set([
+  ChannelType.GuildText,
+  ChannelType.GuildAnnouncement,
+  ChannelType.AnnouncementThread,
+  ChannelType.PublicThread,
+  ChannelType.PrivateThread
+]);
 const PUNISHMENTS = {
   warn: { type: 'Advertência', status: 'Registrado', hist: 'Aviso' },
   timeout: { type: 'Timeout', status: 'Ativo', hist: 'Timeout' },
   kick: { type: 'Expulsão', status: 'Concluído', hist: 'Kick' },
   ban: { type: 'Banimento', status: 'Ativo', hist: 'Ban' }
 };
-
-const PRESENCE = new Set(['online', 'idle', 'dnd', 'offline']);
 const SNOWFLAKE = /^\d{17,20}$/;
 const MASS_MENTION = /@(everyone|here)/i;
-
-let syncing = false;
-let acting = false;
+const STALE_MINUTES = 15;
 
 const stamp = () => new Date().toISOString();
 const log = (...a) => console.log(stamp(), ...a);
@@ -87,58 +80,66 @@ async function upsertAll(table, rows, opts) {
   }
 }
 
-async function syncGuild() {
-  const guild = await client.guilds.fetch(CFG.guildId);
-  const roles = await guild.roles.fetch();
-  const channels = await guild.channels.fetch();
-  const members = await guild.members.fetch();
+async function fetchGuildMembers() {
+  const out = [];
+  let after = '0';
+  for (;;) {
+    const page = await api.get(Routes.guildMembers(CFG.guildId), {
+      query: new URLSearchParams({ limit: '1000', after })
+    });
+    out.push(...page);
+    if (page.length < 1000) break;
+    after = page[page.length - 1].user.id;
+  }
+  return out;
+}
 
-  const roleRows = [...roles.values()]
-    .filter(r => r.id !== guild.id)
+async function syncGuild() {
+  const roles = await api.get(Routes.guildRoles(CFG.guildId));
+  const channels = await api.get(Routes.guildChannels(CFG.guildId));
+  const members = await fetchGuildMembers();
+
+  const roleRows = roles
+    .filter(r => r.id !== CFG.guildId)
     .map(r => ({
       id: r.id,
       name: clip(r.name, 60) || 'Sem nome',
       color: hex(r.color),
       position: r.position,
-      perms: r.permissions.toArray().map(permName)
+      perms: new PermissionsBitField(BigInt(r.permissions)).toArray().map(permName)
     }));
   await upsertAll('roles', roleRows);
 
-  const typed = [...channels.values()]
-    .map(c => ({ c, type: CHANNEL_TYPES.get(c.type) }))
-    .filter(x => x.type);
+  const typed = channels
+    .filter(c => CHANNEL_TYPES.has(c.type))
+    .map(c => ({ c, type: CHANNEL_TYPES.get(c.type) }));
   const catIds = new Set(typed.filter(x => x.type === 'category').map(x => x.c.id));
   const chanRows = typed.map(({ c, type }) => ({
     id: c.id,
     name: clip(c.name, 100) || 'canal',
     type,
-    category_id: type !== 'category' && catIds.has(c.parentId) ? c.parentId : null,
+    category_id: type !== 'category' && catIds.has(c.parent_id) ? c.parent_id : null,
     topic: c.topic ? clip(c.topic, 200) : null,
-    position: c.rawPosition || 0,
-    members: c.isVoiceBased() ? c.members.size : 0
+    position: c.position || 0
   }));
   await upsertAll('channels', chanRows.filter(r => r.type === 'category'));
   await upsertAll('channels', chanRows.filter(r => r.type !== 'category'));
 
-  const human = [...members.values()].filter(m => !m.user.bot);
-  const memberRows = human.map(m => {
-    const st = m.presence ? m.presence.status : 'offline';
-    return {
-      id: m.id,
-      name: clip(m.displayName, 100) || m.user.username,
-      tag: '@' + clip(m.user.username, 60),
-      status: PRESENCE.has(st) ? st : 'offline',
-      joined_at: m.joinedAt ? m.joinedAt.toISOString() : null,
-      active: true
-    };
-  });
+  const humans = members.filter(m => !m.user.bot);
+  const memberRows = humans.map(m => ({
+    id: m.user.id,
+    name: clip(m.nick || m.user.global_name || m.user.username, 100) || m.user.username,
+    tag: '@' + clip(m.user.username, 60),
+    joined_at: m.joined_at || null,
+    active: true
+  }));
   await upsertAll('members', memberRows);
 
   const roleIds = new Set(roleRows.map(r => r.id));
   const desired = new Set();
-  for (const m of human) {
-    for (const rid of m.roles.cache.keys()) {
-      if (roleIds.has(rid)) desired.add(m.id + '|' + rid);
+  for (const m of humans) {
+    for (const rid of m.roles || []) {
+      if (roleIds.has(rid)) desired.add(m.user.id + '|' + rid);
     }
   }
   const existing = await fetchAllRows('member_roles', 'member_id,role_id');
@@ -155,14 +156,22 @@ async function syncGuild() {
     ok(await db.from('member_roles').delete().eq('member_id', r.member_id).eq('role_id', r.role_id));
   }
 
-  const currentIds = new Set(human.map(m => m.id));
+  const currentIds = new Set(humans.map(m => m.user.id));
   const known = await fetchAllRows('members', 'id,active');
   const gone = known.filter(r => r.active && !currentIds.has(r.id)).map(r => r.id);
   for (const part of chunks(gone, 200)) {
-    ok(await db.from('members').update({ active: false, status: 'offline' }).in('id', part));
+    ok(await db.from('members').update({ active: false }).in('id', part));
   }
 
-  log('Sincronizado:', roleRows.length, 'cargos,', chanRows.length, 'canais,', human.length, 'membros');
+  log('Sincronizado:', roleRows.length, 'cargos,', chanRows.length, 'canais,', humans.length, 'membros');
+}
+
+async function recoverStale() {
+  const limit = new Date(Date.now() - STALE_MINUTES * 60000).toISOString();
+  ok(await db.from('bot_actions')
+    .update({ status: 'erro', processed_at: stamp(), error: 'Execução interrompida antes de concluir.' })
+    .eq('status', 'processando')
+    .lt('created_at', limit));
 }
 
 async function recordHistory(a, type, description) {
@@ -186,30 +195,34 @@ async function recordAudit(a, category, action) {
   if (r.error) logErr('Log não gravado:', r.error.message);
 }
 
-async function executeAction(guild, a) {
+async function roleName(roleId) {
+  const { data } = await db.from('roles').select('name').eq('id', roleId).maybeSingle();
+  return data ? data.name : roleId;
+}
+
+async function executeAction(a) {
   const actor = clip(a.actor_name, 100) || 'Painel';
   const reason = clip(actor + ': ' + (a.reason || 'Ação administrativa'), 512);
   if (!SNOWFLAKE.test(a.member_id || '')) throw new Error('Membro sem ID válido do Discord.');
 
   if (a.kind === 'role_add' || a.kind === 'role_remove') {
     if (!SNOWFLAKE.test(a.role_id || '')) throw new Error('Cargo sem ID válido do Discord.');
-    const member = await guild.members.fetch(a.member_id);
-    const role = guild.roles.cache.get(a.role_id);
-    const roleName = role ? role.name : a.role_id;
+    const name = await roleName(a.role_id);
+    const route = Routes.guildMemberRole(CFG.guildId, a.member_id, a.role_id);
     if (a.kind === 'role_add') {
-      await member.roles.add(a.role_id, reason);
+      await api.put(route, { reason });
       const r = await db.from('member_roles').upsert(
         { member_id: a.member_id, role_id: a.role_id },
         { onConflict: 'member_id,role_id', ignoreDuplicates: true }
       );
       if (r.error) logErr('member_roles não atualizado:', r.error.message);
     } else {
-      await member.roles.remove(a.role_id, reason);
+      await api.delete(route, { reason });
       const r = await db.from('member_roles').delete().eq('member_id', a.member_id).eq('role_id', a.role_id);
       if (r.error) logErr('member_roles não atualizado:', r.error.message);
     }
-    await recordHistory(a, 'Cargo', (a.kind === 'role_add' ? 'Aplicado' : 'Removido') + ' o cargo ' + roleName);
-    await recordAudit(a, 'Cargos', (a.kind === 'role_add' ? 'Aplicou' : 'Removeu') + ' o cargo ' + roleName + ' em ' + (a.target_name || member.displayName));
+    await recordHistory(a, 'Cargo', (a.kind === 'role_add' ? 'Aplicado' : 'Removido') + ' o cargo ' + name);
+    await recordAudit(a, 'Cargos', (a.kind === 'role_add' ? 'Aplicou' : 'Removeu') + ' o cargo ' + name + ' em ' + (a.target_name || a.member_id));
     return;
   }
 
@@ -217,14 +230,18 @@ async function executeAction(guild, a) {
   if (!p) throw new Error('Tipo de ação desconhecido: ' + a.kind);
 
   if (a.kind === 'timeout') {
-    const member = await guild.members.fetch(a.member_id);
     const minutes = Math.min(Math.max(Number(a.minutes) || 30, 1), 40320);
-    await member.timeout(minutes * 60000, reason);
+    await api.patch(Routes.guildMember(CFG.guildId, a.member_id), {
+      body: { communication_disabled_until: new Date(Date.now() + minutes * 60000).toISOString() },
+      reason
+    });
   } else if (a.kind === 'kick') {
-    const member = await guild.members.fetch(a.member_id);
-    await member.kick(reason);
+    await api.delete(Routes.guildMember(CFG.guildId, a.member_id), { reason });
   } else if (a.kind === 'ban') {
-    await guild.members.ban(a.member_id, { reason, deleteMessageSeconds: 0 });
+    await api.put(Routes.guildBan(CFG.guildId, a.member_id), {
+      body: { delete_message_seconds: 0 },
+      reason
+    });
   }
 
   const label = clip(a.target_name, 100) || a.member_id;
@@ -240,13 +257,13 @@ async function executeAction(guild, a) {
   if (modLog.error) throw modLog.error;
   await recordHistory(a, p.hist, p.type + ': ' + (clip(a.reason, 300) || 'Sem motivo informado'));
   if (a.kind === 'kick' || a.kind === 'ban') {
-    const r = await db.from('members').update({ active: false, status: 'offline' }).eq('id', a.member_id);
+    const r = await db.from('members').update({ active: false }).eq('id', a.member_id);
     if (r.error) logErr('Membro não marcado como inativo:', r.error.message);
   }
   await recordAudit(a, 'Punições', p.type + ' aplicado em ' + label);
 }
 
-async function processActions(guild) {
+async function processActions() {
   const pending = ok(await db.from('bot_actions')
     .select('*')
     .eq('status', 'pendente')
@@ -260,7 +277,7 @@ async function processActions(guild) {
       .select('id'));
     if (!claimed.length) continue;
     try {
-      await executeAction(guild, a);
+      await executeAction(a);
       ok(await db.from('bot_actions')
         .update({ status: 'concluido', processed_at: stamp(), error: null })
         .eq('id', a.id));
@@ -274,7 +291,7 @@ async function processActions(guild) {
   }
 }
 
-async function processEmbeds(guild) {
+async function processEmbeds() {
   const pending = ok(await db.from('embeds')
     .select('*')
     .eq('status', 'pendente')
@@ -287,20 +304,20 @@ async function processEmbeds(guild) {
       const description = clip(e.description, 4096);
       const footer = clip(e.footer, 2048);
       if (MASS_MENTION.test(content + ' ' + description)) throw new Error('Menções a @everyone e @here não são permitidas.');
-      const channel = await guild.channels.fetch(e.channel_id);
-      if (!channel || !channel.isTextBased() || channel.guildId !== guild.id) throw new Error('Canal inválido.');
-      const payload = { allowedMentions: { parse: [] } };
-      if (content) payload.content = content;
+      const channel = await api.get(Routes.channel(e.channel_id));
+      if (channel.guild_id !== CFG.guildId || !SEND_TYPES.has(channel.type)) throw new Error('Canal inválido para anúncio.');
+      const body = { allowed_mentions: { parse: [] } };
+      if (content) body.content = content;
       if (title || description || footer) {
-        const embed = new EmbedBuilder();
-        if (/^#[0-9a-fA-F]{6}$/.test(e.color || '')) embed.setColor(parseInt(e.color.slice(1), 16));
-        if (title) embed.setTitle(title);
-        if (description) embed.setDescription(description);
-        if (footer) embed.setFooter({ text: footer });
-        payload.embeds = [embed];
+        const embed = {};
+        if (/^#[0-9a-fA-F]{6}$/.test(e.color || '')) embed.color = parseInt(e.color.slice(1), 16);
+        if (title) embed.title = title;
+        if (description) embed.description = description;
+        if (footer) embed.footer = { text: footer };
+        body.embeds = [embed];
       }
-      if (!payload.content && !payload.embeds) throw new Error('Anúncio vazio.');
-      await channel.send(payload);
+      if (!body.content && !body.embeds) throw new Error('Anúncio vazio.');
+      await api.post(Routes.channelMessages(e.channel_id), { body });
       ok(await db.from('embeds').update({ status: 'enviado' }).eq('id', e.id));
       log('Anúncio enviado:', e.id);
     } catch (err) {
@@ -310,48 +327,31 @@ async function processEmbeds(guild) {
   }
 }
 
-async function cycleSync() {
-  if (syncing) return;
-  syncing = true;
+async function main() {
+  let failed = false;
   try {
     await syncGuild();
   } catch (err) {
+    failed = true;
     logErr('Sincronização falhou:', err.message);
-  } finally {
-    syncing = false;
   }
-}
-
-async function cycleActions() {
-  if (acting) return;
-  acting = true;
   try {
-    const guild = await client.guilds.fetch(CFG.guildId);
-    await processActions(guild);
-    await processEmbeds(guild);
+    await recoverStale();
+    await processActions();
   } catch (err) {
-    logErr('Ciclo de ações falhou:', err.message);
-  } finally {
-    acting = false;
+    failed = true;
+    logErr('Fila de ações falhou:', err.message);
   }
+  try {
+    await processEmbeds();
+  } catch (err) {
+    failed = true;
+    logErr('Anúncios falharam:', err.message);
+  }
+  process.exitCode = failed ? 1 : 0;
 }
 
-client.once('ready', async () => {
-  log('Bot online como', client.user.tag);
-  await cycleSync();
-  await cycleActions();
-  setInterval(cycleSync, CFG.syncMs);
-  setInterval(cycleActions, CFG.actionMs);
-});
-
-client.on('error', err => logErr('Erro do cliente:', err.message));
-process.on('unhandledRejection', err => logErr('Promessa rejeitada:', err && err.message ? err.message : err));
-process.on('SIGTERM', () => {
-  client.destroy();
-  process.exit(0);
-});
-
-client.login(CFG.token).catch(err => {
-  logErr('Falha no login:', err.message);
-  process.exit(1);
+main().catch(err => {
+  logErr('Execução abortada:', err.message);
+  process.exitCode = 1;
 });
