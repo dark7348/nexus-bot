@@ -327,7 +327,11 @@ async function processEmbeds() {
   }
 }
 
-async function main() {
+let running = false;
+
+async function cycle() {
+  if (running) return;
+  running = true;
   let failed = false;
   try {
     await syncGuild();
@@ -348,10 +352,25 @@ async function main() {
     failed = true;
     logErr('Anúncios falharam:', err.message);
   }
-  process.exitCode = failed ? 1 : 0;
+  log(failed ? 'Ciclo concluído com erros.' : 'Ciclo concluído.');
+  running = false;
 }
+
+const CYCLE_MS = Math.max(Number(process.env.CYCLE_INTERVAL_MS) || 300000, 60000);
+
+async function main() {
+  log('Bot iniciado. Ciclo a cada', CYCLE_MS / 1000, 'segundos.');
+  await cycle();
+  setInterval(cycle, CYCLE_MS);
+}
+
+process.on('SIGTERM', () => {
+  log('Encerrando por SIGTERM.');
+  process.exit(0);
+});
+process.on('unhandledRejection', err => logErr('Promessa rejeitada:', err && err.message ? err.message : err));
 
 main().catch(err => {
   logErr('Execução abortada:', err.message);
-  process.exitCode = 1;
+  process.exit(1);
 });
