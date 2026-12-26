@@ -333,6 +333,21 @@ async function syncGuild() {
     ok(await db.from('members').update({ active: false }).in('id', part));
   }
 
+  if (roleRows.length) {
+    const keepRoles = new Set(roleRows.map(r => r.id));
+    const staleRoles = (await fetchAllRows('roles', 'id')).map(r => r.id).filter(id => !keepRoles.has(id));
+    for (const part of chunks(staleRoles, 200)) ok(await db.from('roles').delete().in('id', part));
+  }
+  if (chanRows.length) {
+    const keepChans = new Set(chanRows.map(r => r.id));
+    const staleChans = (await fetchAllRows('channels', 'id')).map(r => r.id).filter(id => !keepChans.has(id));
+    for (const part of chunks(staleChans, 200)) ok(await db.from('channels').delete().in('id', part));
+  }
+  ok(await db.from('bot_settings').upsert({
+    key: 'sync_stats',
+    value: { humans: humans.length, bots: members.length - humans.length, roles: roleRows.length, channels: chanRows.length, at: stamp() },
+    updated_at: stamp()
+  }));
   log('Sincronizado:', roleRows.length, 'cargos,', chanRows.length, 'canais,', humans.length, 'membros');
 }
 
