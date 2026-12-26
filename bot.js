@@ -1,8 +1,12 @@
 'use strict';
-const { REST, Routes, ChannelType, PermissionsBitField } = require('discord.js');
-const { createClient } = require('@supabase/supabase-js');
-const ws = require('ws');
 const http = require('http');
+const ws = require('ws');
+const {
+  Client, GatewayIntentBits, REST, Routes, ChannelType, PermissionFlagsBits,
+  PermissionsBitField, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle,
+  SlashCommandBuilder, MessageFlags, StringSelectMenuBuilder, StringSelectMenuOptionBuilder
+} = require('discord.js');
+const { createClient } = require('@supabase/supabase-js');
 
 function required(name) {
   const v = (process.env[name] || '').trim();
@@ -15,7 +19,9 @@ const CFG = {
   guildId: required('GUILD_ID'),
   supabaseUrl: required('SUPABASE_URL'),
   serviceKey: required('SUPABASE_SERVICE_ROLE_KEY'),
-  batch: 500
+  batch: 500,
+  cycleMs: Math.max(Number(process.env.CYCLE_INTERVAL_MS) || 300000, 60000),
+  port: Number(process.env.PORT) || 3000
 };
 if (!/^\d{17,20}$/.test(CFG.guildId)) throw new Error('GUILD_ID inválido.');
 
@@ -24,6 +30,16 @@ const db = createClient(CFG.supabaseUrl, CFG.serviceKey, {
   realtime: { transport: ws }
 });
 const api = new REST({ version: '10' }).setToken(CFG.token);
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers,
+    GatewayIntentBits.GuildPresences,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildModeration
+  ]
+});
 
 const CHANNEL_TYPES = new Map([
   [ChannelType.GuildText, 'text'],
@@ -46,9 +62,14 @@ const PUNISHMENTS = {
   kick: { type: 'Expulsão', status: 'Concluído', hist: 'Kick' },
   ban: { type: 'Banimento', status: 'Ativo', hist: 'Ban' }
 };
+const PRESENCE = new Set(['online', 'idle', 'dnd', 'offline']);
 const SNOWFLAKE = /^\d{17,20}$/;
 const MASS_MENTION = /@(everyone|here)/i;
 const STALE_MINUTES = 15;
+const STRUCT = new Set(['role_create', 'role_update', 'role_delete', 'channel_create', 'channel_update', 'channel_delete']);
+const DISCORD_CHANNEL_TYPE = { text: 0, support: 0, voice: 2, announcement: 5, stage: 13, forum: 15, category: 4 };
+const TEXT_LIKE = new Set(['text', 'support', 'announcement', 'forum']);
+const INVITE = /(discord\.gg|discord(app)?\.com\/invite)\//i;
 
 const stamp = () => new Date().toISOString();
 const log = (...a) => console.log(stamp(), ...a);
@@ -65,6 +86,31 @@ const ok = res => {
 };
 const hex = c => (c ? '#' + c.toString(16).padStart(6, '0') : '#71717a');
 const permName = n => n.replace(/([a-z])([A-Z])/g, '$1_$2').toUpperCase();
+const validHex = c => (/^#[0-9a-fA-F]{6}$/.test(c || '') ? c.toLowerCase() : null);
+const colorInt = c => {
+  const v = validHex(c);
+  return v ? parseInt(v.slice(1), 16) : 0;
+};
+const flagName = s => s.split('_').map(w => w.charAt(0) + w.slice(1).toLowerCase()).join('');
+const permsBits = list => {
+  const names = (Array.isArray(list) ? list : []).map(flagName).filter(n => PermissionsBitField.Flags[n] !== undefined);
+  return new PermissionsBitField(names).bitfield.toString();
+};
+const channelName = (name, type) => {
+  const n = clip(name, 100) || 'canal';
+  return TEXT_LIKE.has(type) ? n.toLowerCase().replace(/\s+/g, '-') : n;
+};
+
+const state = {
+  settings: {},
+  modules: {},
+  ticketChannels: new Map(),
+  lockdownUntil: 0,
+  joins: [],
+  spam: new Map()
+};
+const presenceMap = new Map();
+const presenceDirty = new Set();
 
 async function fetchAllRows(table, cols) {
   const out = [];
@@ -96,6 +142,127 @@ async function fetchGuildMembers() {
   }
   return out;
 }
+
+async function loadState() {
+  const prevIds = [...state.ticketChannels.keys()];
+  const rows = ok(await db.from('bot_settings').select('key,value'));
+  state.settings = {};
+  for (const r of rows) state.settings[r.key] = r.value || {};
+  state.panelState = state.settings.ticket_panel || {};
+  const mods = ok(await db.from('bot_modules').select('key,enabled'));
+  state.modules = {};
+  for (const m of mods) state.modules[m.key] = !!m.enabled;
+  const tk = ok(await db.from('tickets')
+    .select('id,channel_id,opener_id,staff_name,status,last_activity_at,last_sender_id,warned_at')
+    .neq('status', 'Encerrado')
+    .not('channel_id', 'is', null));
+  state.ticketChannels = new Map(tk.map(t => [t.channel_id, t]));
+  for (const id of prevIds) {
+    if (state.ticketChannels.has(id)) continue;
+    const ch = client.channels.cache.get(id);
+    if (ch) await closeManagedChannel(ch, ticketRules().closeMode);
+  }
+}
+const on = key => state.modules[key] !== false;
+
+function normName(s) {
+  return String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+}
+
+function ticketRules() {
+  const cfg = state.settings.tickets || {};
+  const cats = (Array.isArray(cfg.category_ids) ? cfg.category_ids : []).filter(x => SNOWFLAKE.test(x)).slice(0, 3);
+  const manual = new Set((Array.isArray(cfg.manual_channel_ids) ? cfg.manual_channel_ids : []).filter(x => SNOWFLAKE.test(x)));
+  const idle = Math.min(Math.max(Number(cfg.idle_minutes) || 10, 5), 120);
+  return {
+    cats,
+    pattern: normName(cfg.pattern),
+    manual,
+    idle,
+    closeMode: cfg.close_mode === 'delete' ? 'delete' : 'lock'
+  };
+}
+
+function isManagedChannel(ch, rules) {
+  if (ch.type !== ChannelType.GuildText && ch.type !== ChannelType.GuildAnnouncement) return false;
+  if (rules.manual.has(ch.id)) return true;
+  const inCat = rules.cats.length === 0 || rules.cats.includes(ch.parentId);
+  if (rules.pattern) return inCat && normName(ch.name).includes(rules.pattern);
+  return rules.cats.length > 0 && rules.cats.includes(ch.parentId);
+}
+
+async function closeManagedChannel(ch, mode) {
+  if (mode === 'delete') {
+    await ch.delete('Ticket encerrado').catch(e => logErr('Canal não removido:', e.message));
+    return;
+  }
+  await ch.permissionOverwrites.edit(ch.guild.id, { SendMessages: false })
+    .catch(e => logErr('Bloqueio do canal falhou:', e.message));
+  for (const ow of [...ch.permissionOverwrites.cache.values()]) {
+    if (ow.id === client.user.id || ow.id === ch.guild.id) continue;
+    await ch.permissionOverwrites.edit(ow.id, { SendMessages: false }).catch(() => {});
+  }
+}
+
+async function scanManagedTickets() {
+  if (!on('tickets')) return;
+  const rules = ticketRules();
+  if (!rules.pattern && !rules.cats.length && !rules.manual.size) return;
+  const known = new Set((await fetchAllRows('tickets', 'channel_id')).map(r => r.channel_id));
+  for (const ch of client.channels.cache.values()) {
+    if (ch.guildId !== CFG.guildId || known.has(ch.id) || !isManagedChannel(ch, rules)) continue;
+    const parent = ch.parentId ? client.channels.cache.get(ch.parentId) : null;
+    const row = ok(await db.from('tickets').insert({
+      title: clip(ch.name, 200),
+      user_name: 'Sem autor',
+      category: clip(parent ? parent.name : 'Canal', 60),
+      priority: 'Média',
+      status: 'Aberto',
+      staff_name: 'Não atribuído',
+      channel_id: ch.id,
+      last_activity_at: stamp()
+    }).select('id,channel_id,opener_id,staff_name,status,last_activity_at,last_sender_id,warned_at').single());
+    known.add(ch.id);
+    state.ticketChannels.set(ch.id, row);
+    await audit('Tickets', 'Canal de atendimento assumido pelo bot: #' + ch.name);
+  }
+}
+
+async function checkIdleTickets() {
+  if (!on('tickets')) return;
+  const rules = ticketRules();
+  const rows = ok(await db.from('tickets')
+    .select('id,channel_id,opener_id,last_sender_id,last_activity_at,warned_at')
+    .neq('status', 'Encerrado')
+    .not('channel_id', 'is', null));
+  const now = Date.now();
+  for (const t of rows) {
+    try {
+      const ch = client.channels.cache.get(t.channel_id);
+      if (!ch) continue;
+      const last = t.last_activity_at ? new Date(t.last_activity_at).getTime() : now;
+      const idle = (now - last) / 60000;
+      if (idle >= rules.idle) {
+        ok(await db.from('tickets').update({ status: 'Encerrado' }).eq('id', t.id));
+        state.ticketChannels.delete(t.channel_id);
+        await closeManagedChannel(ch, rules.closeMode);
+        await audit('Tickets', 'Ticket fechado por inatividade: #' + ch.name);
+        continue;
+      }
+      if (idle >= rules.idle - 1 && !t.warned_at) {
+        const ids = [t.opener_id, t.last_sender_id].filter((v, i, a) => v && a.indexOf(v) === i);
+        await ch.send({
+          content: 'Este ticket está sem mensagens há ' + (rules.idle - 1) + ' minutos. Respondam em 1 minuto ou ele será fechado. ' + ids.map(x => '<@' + x + '>').join(' '),
+          allowedMentions: { users: ids }
+        });
+        ok(await db.from('tickets').update({ warned_at: stamp() }).eq('id', t.id));
+      }
+    } catch (err) {
+      logErr('Verificação de inatividade falhou:', err.message);
+    }
+  }
+}
+
 
 async function syncGuild() {
   const roles = await api.get(Routes.guildRoles(CFG.guildId));
@@ -169,6 +336,15 @@ async function syncGuild() {
   log('Sincronizado:', roleRows.length, 'cargos,', chanRows.length, 'canais,', humans.length, 'membros');
 }
 
+async function flushPresence() {
+  const ids = [...presenceDirty];
+  presenceDirty.clear();
+  for (const id of ids) {
+    const r = await db.from('members').update({ status: presenceMap.get(id) || 'offline' }).eq('id', id);
+    if (r.error) logErr('Status não gravado:', r.error.message);
+  }
+}
+
 async function recoverStale() {
   const limit = new Date(Date.now() - STALE_MINUTES * 60000).toISOString();
   ok(await db.from('bot_actions')
@@ -191,7 +367,7 @@ async function recordAudit(a, category, action) {
   const r = await db.from('audit_logs').insert({
     category,
     action: clip(action, 200),
-    details: { actionId: a.id, kind: a.kind, memberId: a.member_id, roleId: a.role_id || null },
+    details: { actionId: a.id, kind: a.kind, memberId: a.member_id || null, roleId: a.target_id || a.role_id || null },
     actor_id: a.actor_id || null,
     actor_name: clip(a.actor_name, 100) || 'Painel'
   });
@@ -203,38 +379,6 @@ async function roleName(roleId) {
   return data ? data.name : roleId;
 }
 
-const STRUCT = new Set(['role_create', 'role_update', 'role_delete', 'channel_create', 'channel_update', 'channel_delete']);
-const DISCORD_CHANNEL_TYPE = { text: 0, support: 0, voice: 2, announcement: 5, stage: 13, forum: 15, category: 4 };
-const TEXT_LIKE = new Set(['text', 'support', 'announcement', 'forum']);
-
-function flagName(s) {
-  return s.split('_').map(w => w.charAt(0) + w.slice(1).toLowerCase()).join('');
-}
-function permsBits(list) {
-  const names = (Array.isArray(list) ? list : []).map(flagName).filter(n => PermissionsBitField.Flags[n] !== undefined);
-  return new PermissionsBitField(names).bitfield.toString();
-}
-function validHex(c) {
-  return /^#[0-9a-fA-F]{6}$/.test(c || '') ? c.toLowerCase() : null;
-}
-function colorInt(c) {
-  const v = validHex(c);
-  return v ? parseInt(v.slice(1), 16) : 0;
-}
-function channelName(name, type) {
-  const n = clip(name, 100) || 'canal';
-  return TEXT_LIKE.has(type) ? n.toLowerCase().replace(/\s+/g, '-') : n;
-}
-async function auditStruct(a, category, action) {
-  const r = await db.from('audit_logs').insert({
-    category,
-    action: clip(action, 200),
-    details: { actionId: a.id, kind: a.kind, targetId: a.target_id || null },
-    actor_id: a.actor_id || null,
-    actor_name: clip(a.actor_name, 100) || 'Painel'
-  });
-  if (r.error) logErr('Log não gravado:', r.error.message);
-}
 async function executeStructure(a, actor) {
   const p = a.payload || {};
   const reason = clip(actor + ': ' + (a.reason || 'Ação administrativa'), 512);
@@ -253,7 +397,7 @@ async function executeStructure(a, actor) {
       position: created.position || 0,
       perms: Array.isArray(p.perms) ? p.perms : []
     }));
-    await auditStruct(a, 'Cargos', 'Criou o cargo ' + name);
+    await recordAudit(a, 'Cargos', 'Criou o cargo ' + name);
     return;
   }
 
@@ -266,13 +410,13 @@ async function executeStructure(a, actor) {
     if (name) body.name = name;
     if (color) body.color = colorInt(color);
     if (Array.isArray(p.perms)) body.permissions = permsBits(p.perms);
-    await api.patch(Routes.guildRole(CFG.guildId, roleId), { body, reason });
+    if (Object.keys(body).length) await api.patch(Routes.guildRole(CFG.guildId, roleId), { body, reason });
     const upd = {};
     if (name) upd.name = name;
     if (color) upd.color = color;
     if (Array.isArray(p.perms)) upd.perms = p.perms;
     if (Object.keys(upd).length) ok(await db.from('roles').update(upd).eq('id', roleId));
-    await auditStruct(a, 'Cargos', 'Editou o cargo ' + (name || a.target_name || roleId));
+    await recordAudit(a, 'Cargos', 'Editou o cargo ' + (name || a.target_name || roleId));
     return;
   }
 
@@ -281,7 +425,7 @@ async function executeStructure(a, actor) {
     if (!SNOWFLAKE.test(roleId || '')) throw new Error('Cargo sem ID válido do Discord.');
     await api.delete(Routes.guildRole(CFG.guildId, roleId), { reason });
     ok(await db.from('roles').delete().eq('id', roleId));
-    await auditStruct(a, 'Cargos', 'Excluiu o cargo ' + (a.target_name || roleId));
+    await recordAudit(a, 'Cargos', 'Excluiu o cargo ' + (a.target_name || roleId));
     return;
   }
 
@@ -303,7 +447,7 @@ async function executeStructure(a, actor) {
       topic,
       position: created.position || 0
     }));
-    await auditStruct(a, 'Canais', 'Criou ' + (type === 'category' ? 'a categoria ' : 'o canal ') + name);
+    await recordAudit(a, 'Canais', 'Criou ' + (type === 'category' ? 'a categoria ' : 'o canal ') + name);
     return;
   }
 
@@ -330,7 +474,7 @@ async function executeStructure(a, actor) {
     }
     if (Object.keys(body).length) await api.patch(Routes.channel(chId), { body, reason });
     if (Object.keys(upd).length) ok(await db.from('channels').update(upd).eq('id', chId));
-    await auditStruct(a, 'Canais', 'Editou o canal ' + (upd.name || a.target_name || chId));
+    await recordAudit(a, 'Canais', 'Editou o canal ' + (upd.name || a.target_name || chId));
     return;
   }
 
@@ -339,7 +483,7 @@ async function executeStructure(a, actor) {
     if (!SNOWFLAKE.test(chId || '')) throw new Error('Canal sem ID válido do Discord.');
     await api.delete(Routes.channel(chId), { reason });
     ok(await db.from('channels').delete().eq('id', chId));
-    await auditStruct(a, 'Canais', 'Excluiu o canal ' + (a.target_name || chId));
+    await recordAudit(a, 'Canais', 'Excluiu o canal ' + (a.target_name || chId));
     return;
   }
 
@@ -349,7 +493,9 @@ async function executeStructure(a, actor) {
 async function executeAction(a) {
   const actor = clip(a.actor_name, 100) || 'Painel';
   const reason = clip(actor + ': ' + (a.reason || 'Ação administrativa'), 512);
+
   if (STRUCT.has(a.kind)) return executeStructure(a, actor);
+
   if (!SNOWFLAKE.test(a.member_id || '')) throw new Error('Membro sem ID válido do Discord.');
 
   if (a.kind === 'role_add' || a.kind === 'role_remove') {
@@ -457,7 +603,7 @@ async function processEmbeds() {
       if (content) body.content = content;
       if (title || description || footer) {
         const embed = {};
-        if (/^#[0-9a-fA-F]{6}$/.test(e.color || '')) embed.color = parseInt(e.color.slice(1), 16);
+        if (validHex(e.color)) embed.color = parseInt(e.color.slice(1), 16);
         if (title) embed.title = title;
         if (description) embed.description = description;
         if (footer) embed.footer = { text: footer };
@@ -474,59 +620,461 @@ async function processEmbeds() {
   }
 }
 
-let running = false;
+async function audit(category, text) {
+  const r = await db.from('audit_logs').insert({ category, action: clip(text, 200), details: {}, actor_name: 'Bot' });
+  if (r.error) logErr('Log não gravado:', r.error.message);
+  const cfg = state.settings.audit || {};
+  if (!on('logs') || !SNOWFLAKE.test(cfg.channel_id || '')) return;
+  const ch = client.channels.cache.get(cfg.channel_id);
+  if (!ch || !ch.isTextBased()) return;
+  await ch.send({
+    embeds: [new EmbedBuilder().setTitle(clip(category, 60)).setDescription(clip(text, 2000)).setTimestamp()],
+    allowedMentions: { parse: [] }
+  }).catch(e => logErr('Canal de logs falhou:', e.message));
+}
 
+function isStaffMember(member) {
+  if (!member) return false;
+  if (member.permissions.has(PermissionFlagsBits.Administrator)) return true;
+  const ids = (state.settings.tickets && state.settings.tickets.support_role_ids) || [];
+  return ids.some(id => member.roles.cache.has(id));
+}
+
+async function sendWelcome(member) {
+  if (!on('welcome')) return;
+  const cfg = state.settings.welcome || {};
+  if (SNOWFLAKE.test(cfg.role_id || '')) {
+    await member.roles.add(cfg.role_id, 'Boas-vindas automáticas').catch(e => logErr('Cargo de boas-vindas falhou:', e.message));
+  }
+  if (!SNOWFLAKE.test(cfg.channel_id || '')) return;
+  const ch = client.channels.cache.get(cfg.channel_id);
+  if (!ch || !ch.isTextBased()) return;
+  const text = clip(cfg.message || 'Bem-vindo(a), {usuario}!', 1500).replace(/\{usuario\}/g, '<@' + member.id + '>');
+  await ch.send({ content: text, allowedMentions: { users: [member.id] } }).catch(e => logErr('Boas-vindas falhou:', e.message));
+}
+
+async function automod(message) {
+  if (!on('automod')) return;
+  const cfg = state.settings.automod || {};
+  const content = message.content || '';
+  const low = content.toLowerCase();
+  let reason = null;
+  if (cfg.block_invites !== false && INVITE.test(content)) reason = 'Convite de outro servidor';
+  if (!reason && (cfg.words || []).some(w => w && low.includes(w))) reason = 'Palavra proibida';
+  if (!reason) {
+    const now = Date.now();
+    const limit = cfg.spam_limit || 5;
+    const win = (cfg.spam_seconds || 5) * 1000;
+    const arr = (state.spam.get(message.author.id) || []).filter(t => now - t < win);
+    arr.push(now);
+    state.spam.set(message.author.id, arr);
+    if (arr.length >= limit) {
+      reason = 'Spam';
+      state.spam.delete(message.author.id);
+    }
+  }
+  if (!reason) return;
+  await message.delete().catch(e => logErr('Mensagem não apagada:', e.message));
+  if (reason === 'Spam' && message.member) {
+    await message.member.timeout(5 * 60000, 'AutoMod: spam').catch(e => logErr('Timeout falhou:', e.message));
+  }
+  const r = await db.from('mod_logs').insert({
+    type: reason === 'Spam' ? 'Timeout' : 'Advertência',
+    target_id: message.author.id,
+    target_name: clip(message.author.username, 100),
+    mod_id: null,
+    mod_name: 'AutoMod',
+    reason: clip(reason + ' em #' + (message.channel.name || '?'), 500),
+    status: reason === 'Spam' ? 'Ativo' : 'Registrado'
+  });
+  if (r.error) logErr('Log do AutoMod não gravado:', r.error.message);
+  await audit('AutoMod', reason + ' de ' + message.author.username + ' em #' + (message.channel.name || '?'));
+}
+
+const TICKET_MAX_TYPES = 25;
+const SUPPORT_PERMS = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory];
+
+function ticketTypes() {
+  const cfg = state.settings.tickets || {};
+  return (Array.isArray(cfg.types) ? cfg.types : [])
+    .filter(t => t && t.enabled !== false && clip(t.label, 100) && clip(t.id, 40) && SNOWFLAKE.test(t.category_id || ''))
+    .slice(0, TICKET_MAX_TYPES);
+}
+
+function supportRoles() {
+  const cfg = state.settings.tickets || {};
+  return (cfg.support_role_ids || []).filter(x => SNOWFLAKE.test(x));
+}
+
+function ticketWelcome(openerId, support, type, text) {
+  const embed = new EmbedBuilder()
+    .setTitle('Ticket: ' + clip(type.label, 200))
+    .setDescription(clip(text || 'Explique o motivo e aguarde a equipe.', 1000))
+    .setColor(0x8b5cf6);
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('ticket:claim').setLabel('Assumir').setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId('ticket:close').setLabel('Fechar').setStyle(ButtonStyle.Danger)
+  );
+  const mentions = ['<@' + openerId + '>'].concat(support.map(x => '<@&' + x + '>')).join(' ');
+  return {
+    content: mentions,
+    embeds: [embed],
+    components: [row],
+    allowedMentions: { users: [openerId], roles: support }
+  };
+}
+
+async function openTicket(i, typeId) {
+  if (!on('tickets')) return i.reply({ content: 'O sistema de tickets está desligado.', flags: MessageFlags.Ephemeral });
+  const type = ticketTypes().find(t => t.id === typeId);
+  if (!type) return i.reply({ content: 'Este tipo de ticket não está disponível.', flags: MessageFlags.Ephemeral });
+  await i.deferReply({ flags: MessageFlags.Ephemeral });
+  const existing = [...state.ticketChannels.values()].find(t => t.opener_id === i.user.id);
+  if (existing) return i.editReply('Você já tem um ticket aberto: <#' + existing.channel_id + '>.');
+  const support = supportRoles();
+  const base = clip(i.user.username, 30).toLowerCase().replace(/[^a-z0-9-]/g, '-') || 'usuario';
+  const name = clip('ticket-' + type.id + '-' + base, 100);
+  const overwrites = [
+    { id: i.guild.id, deny: [PermissionFlagsBits.ViewChannel] },
+    { id: i.user.id, allow: SUPPORT_PERMS },
+    { id: client.user.id, allow: [...SUPPORT_PERMS, PermissionFlagsBits.ManageChannels] }
+  ];
+  for (const rid of support) overwrites.push({ id: rid, allow: SUPPORT_PERMS });
+  const channel = await i.guild.channels.create({
+    name,
+    type: ChannelType.GuildText,
+    parent: type.category_id,
+    permissionOverwrites: overwrites,
+    topic: clip('Ticket ' + type.label + ' de ' + i.user.id, 1024),
+    reason: 'Ticket aberto por ' + i.user.username
+  });
+  const row = ok(await db.from('tickets').insert({
+    title: clip(type.label + ' de ' + i.user.username, 200),
+    user_name: clip(i.user.username, 100),
+    user_id: i.user.id,
+    category: clip(type.label, 60),
+    priority: 'Média',
+    status: 'Aberto',
+    staff_name: 'Não atribuído',
+    channel_id: channel.id,
+    opener_id: i.user.id,
+    type_id: type.id
+  }).select('id,channel_id,opener_id,staff_name,status').single());
+  state.ticketChannels.set(channel.id, row);
+  await channel.send(ticketWelcome(i.user.id, support, type, state.settings.tickets && state.settings.tickets.open_message));
+  await audit('Tickets', 'Ticket ' + type.label + ' aberto por ' + i.user.username + ' em #' + channel.name);
+  return i.editReply('Ticket criado: <#' + channel.id + '>');
+}
+
+async function claimTicket(i) {
+  const t = state.ticketChannels.get(i.channelId);
+  if (!t) return i.reply({ content: 'Este canal não é um ticket aberto.', flags: MessageFlags.Ephemeral });
+  if (!isStaffMember(i.member)) return i.reply({ content: 'Somente a equipe de suporte pode assumir tickets.', flags: MessageFlags.Ephemeral });
+  const name = clip(i.member.displayName || i.user.username, 100);
+  ok(await db.from('tickets').update({ staff_name: name, status: 'Em andamento' }).eq('id', t.id));
+  t.staff_name = name;
+  t.status = 'Em andamento';
+  await i.reply({ content: name + ' assumiu este ticket.' });
+  await audit('Tickets', name + ' assumiu o ticket em #' + i.channel.name);
+}
+
+async function closeTicket(i) {
+  const t = state.ticketChannels.get(i.channelId);
+  if (!t) return i.reply({ content: 'Este canal não é um ticket aberto.', flags: MessageFlags.Ephemeral });
+  if (!isStaffMember(i.member) && i.user.id !== t.opener_id) {
+    return i.reply({ content: 'Somente o autor do ticket ou a equipe pode fechá-lo.', flags: MessageFlags.Ephemeral });
+  }
+  ok(await db.from('tickets').update({ status: 'Encerrado' }).eq('id', t.id));
+  state.ticketChannels.delete(i.channelId);
+  await i.reply({ content: 'Ticket encerrado.' });
+  await audit('Tickets', 'Ticket encerrado em #' + i.channel.name + ' por ' + i.user.username);
+  await closeManagedChannel(i.channel, ticketRules().closeMode);
+}
+
+async function sendPanel(channel, types, text) {
+  const embed = new EmbedBuilder().setTitle('Central de atendimento').setDescription(text).setColor(0x8b5cf6);
+  const menu = new StringSelectMenuBuilder()
+    .setCustomId('ticket:type')
+    .setPlaceholder('Escolha o tipo de atendimento')
+    .addOptions(types.map(t => new StringSelectMenuOptionBuilder()
+      .setLabel(clip(t.label, 100))
+      .setValue(t.id)
+      .setDescription(clip(t.description || 'Abrir ticket', 100))));
+  return channel.send({
+    embeds: [embed],
+    components: [new ActionRowBuilder().addComponents(menu)],
+    allowedMentions: { parse: [] }
+  });
+}
+
+async function ensurePanel(force) {
+  if (!on('tickets')) return;
+  const cfg = state.settings.tickets || {};
+  if (!SNOWFLAKE.test(cfg.panel_channel_id || '')) return;
+  const types = ticketTypes();
+  if (!types.length) return;
+  const text = clip(cfg.open_message || 'Escolha o tipo de atendimento abaixo.', 1000);
+  const hash = JSON.stringify([types.map(t => [t.id, t.label, t.description || '', t.category_id]), text]);
+  const prev = state.panelState || {};
+  if (!force && prev.hash === hash && prev.channel_id === cfg.panel_channel_id && prev.message_id) return;
+  const ch = client.channels.cache.get(cfg.panel_channel_id);
+  if (!ch || !ch.isTextBased()) return;
+  if (prev.message_id && prev.channel_id) {
+    const old = client.channels.cache.get(prev.channel_id);
+    if (old && old.isTextBased()) await old.messages.delete(prev.message_id).catch(() => {});
+  }
+  const msg = await sendPanel(ch, types, text);
+  const value = { message_id: msg.id, channel_id: ch.id, hash };
+  ok(await db.from('bot_settings').upsert({ key: 'ticket_panel', value, updated_at: stamp() }));
+  state.panelState = value;
+  log('Painel de tickets publicado em', ch.name);
+}
+
+async function publishTicketPanel(i) {
+  if (!i.memberPermissions || !i.memberPermissions.has(PermissionFlagsBits.Administrator)) {
+    return i.reply({ content: 'Somente administradores podem publicar o painel.', flags: MessageFlags.Ephemeral });
+  }
+  const cfg = state.settings.tickets || {};
+  if (!SNOWFLAKE.test(cfg.panel_channel_id || '')) {
+    return i.reply({ content: 'Escolha o canal do painel no site.', flags: MessageFlags.Ephemeral });
+  }
+  if (!ticketTypes().length) {
+    return i.reply({ content: 'Cadastre pelo menos um tipo de ticket no site, com categoria.', flags: MessageFlags.Ephemeral });
+  }
+  await ensurePanel(true);
+  return i.reply({ content: 'Painel publicado em <#' + cfg.panel_channel_id + '>.', flags: MessageFlags.Ephemeral });
+}
+
+function closeChannel(channel, note) {
+  return channel.send({ content: note + '. Este canal será removido em 5 segundos.', allowedMentions: { parse: [] } })
+    .catch(() => {})
+    .then(() => {
+      setTimeout(() => {
+        channel.delete(note).catch(e => logErr('Canal de ticket não removido:', e.message));
+      }, 5000);
+    });
+}
+
+async function deliverStaffMessages() {
+  const rows = ok(await db.from('ticket_messages')
+    .select('id,sender_name,body,ticket_id,tickets(channel_id)')
+    .eq('delivered', false)
+    .eq('sender_kind', 'staff')
+    .order('created_at', { ascending: true })
+    .limit(50));
+  for (const r of rows) {
+    const chId = r.tickets ? r.tickets.channel_id : null;
+    const ch = chId ? client.channels.cache.get(chId) : null;
+    if (ch && ch.isTextBased()) {
+      await ch.send({
+        content: '**' + clip(r.sender_name, 40) + '** (painel): ' + clip(r.body, 1800),
+        allowedMentions: { parse: [] }
+      }).catch(e => logErr('Mensagem do painel não enviada:', e.message));
+    }
+    await db.from('ticket_messages').update({ delivered: true }).eq('id', r.id);
+  }
+}
+
+async function registerCommands() {
+  const guild = await client.guilds.fetch(CFG.guildId);
+  await guild.commands.set([
+    new SlashCommandBuilder()
+      .setName('painel-tickets')
+      .setDescription('Publica o painel de abertura de tickets')
+      .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+      .toJSON()
+  ]);
+}
+
+client.once('ready', async c => {
+  log('Gateway online como', c.user.tag);
+  try {
+    await registerCommands();
+    log('Comandos registrados.');
+  } catch (err) {
+    logErr('Comandos falharam:', err.message);
+  }
+  await cycle();
+  setInterval(cycle, CFG.cycleMs);
+});
+
+client.on('presenceUpdate', (oldP, newP) => {
+  const p = newP || oldP;
+  if (!p || !p.guild || p.guild.id !== CFG.guildId || !p.userId) return;
+  const st = newP && newP.status ? newP.status : 'offline';
+  presenceMap.set(p.userId, PRESENCE.has(st) ? st : 'offline');
+  presenceDirty.add(p.userId);
+});
+
+client.on('guildMemberAdd', async member => {
+  if (member.guild.id !== CFG.guildId || member.user.bot) return;
+  try {
+    const now = Date.now();
+    const cfg = state.settings.antiraid || {};
+    const win = (cfg.seconds || 15) * 1000;
+    state.joins = state.joins.filter(t => now - t < win);
+    state.joins.push(now);
+    if (on('antiraid') && state.joins.length >= (cfg.joins || 10) && state.lockdownUntil < now) {
+      state.lockdownUntil = now + (cfg.lockdown_minutes || 10) * 60000;
+      await audit('Anti-Raid', 'Modo bloqueio ativado após ' + state.joins.length + ' entradas em pouco tempo.');
+    }
+    if (on('antiraid') && state.lockdownUntil > now) {
+      await member.kick('Anti-Raid: modo bloqueio ativo').catch(e => logErr('Expulsão no bloqueio falhou:', e.message));
+      await audit('Anti-Raid', 'Entrada bloqueada: ' + member.user.username);
+      return;
+    }
+    await audit('Entrada', member.user.username + ' entrou no servidor.');
+    await sendWelcome(member);
+  } catch (err) {
+    logErr('Entrada de membro falhou:', err.message);
+  }
+});
+
+client.on('guildMemberRemove', async member => {
+  if (member.guild.id !== CFG.guildId || member.user.bot) return;
+  await audit('Saída', member.user.username + ' saiu do servidor.').catch(e => logErr('Log de saída falhou:', e.message));
+});
+
+client.on('guildBanAdd', async ban => {
+  if (ban.guild.id !== CFG.guildId) return;
+  await audit('Banimento', ban.user.username + ' foi banido.').catch(e => logErr('Log de banimento falhou:', e.message));
+});
+
+client.on('messageDelete', async message => {
+  if (!message.guild || message.guild.id !== CFG.guildId) return;
+  if (message.author && message.author.bot) return;
+  if (state.ticketChannels.has(message.channelId)) return;
+  const who = message.author ? message.author.username : 'desconhecido';
+  const text = clip(message.content || '[sem texto]', 200);
+  await audit('Mensagens', 'Mensagem apagada em #' + (message.channel ? message.channel.name : '?') + ' por ' + who + ': ' + text)
+    .catch(e => logErr('Log de mensagem falhou:', e.message));
+});
+
+client.on('channelCreate', async channel => {
+  if (!channel.guild || channel.guild.id !== CFG.guildId || channel.name.startsWith('ticket-')) return;
+  await audit('Canais', 'Canal criado: #' + channel.name).catch(e => logErr('Log de canal falhou:', e.message));
+});
+
+client.on('channelDelete', async channel => {
+  if (!channel.guild || channel.guild.id !== CFG.guildId || channel.name.startsWith('ticket-')) return;
+  await audit('Canais', 'Canal excluído: #' + channel.name).catch(e => logErr('Log de canal falhou:', e.message));
+});
+
+client.on('roleCreate', async role => {
+  if (role.guild.id !== CFG.guildId) return;
+  await audit('Cargos', 'Cargo criado: ' + role.name).catch(e => logErr('Log de cargo falhou:', e.message));
+});
+
+client.on('roleDelete', async role => {
+  if (role.guild.id !== CFG.guildId) return;
+  await audit('Cargos', 'Cargo excluído: ' + role.name).catch(e => logErr('Log de cargo falhou:', e.message));
+});
+
+client.on('messageCreate', async message => {
+  if (!message.guild || message.guild.id !== CFG.guildId || message.author.bot) return;
+  try {
+    const ticket = state.ticketChannels.get(message.channelId);
+    if (ticket) {
+      const staff = isStaffMember(message.member);
+      const name = clip(message.author.username, 100);
+      const update = {
+        last_activity_at: stamp(),
+        last_sender_id: message.author.id,
+        last_sender_name: name,
+        warned_at: null
+      };
+      if (!ticket.opener_id && !staff) {
+        update.opener_id = message.author.id;
+        update.user_name = name;
+        ticket.opener_id = message.author.id;
+      }
+      ticket.last_sender_id = message.author.id;
+      ticket.warned_at = null;
+      const u = await db.from('tickets').update(update).eq('id', ticket.id);
+      if (u.error) logErr('Atividade do ticket não gravada:', u.error.message);
+      const r = await db.from('ticket_messages').insert({
+        ticket_id: ticket.id,
+        sender_name: name,
+        sender_kind: staff ? 'staff' : 'user',
+        body: clip(message.content, 1500) || '[sem texto]',
+        delivered: true
+      });
+      if (r.error) logErr('Mensagem do ticket não gravada:', r.error.message);
+    }
+    if (message.member && !message.member.permissions.has(PermissionFlagsBits.ManageMessages)) {
+      await automod(message);
+    }
+  } catch (err) {
+    logErr('Processamento de mensagem falhou:', err.message);
+  }
+});
+
+client.on('interactionCreate', async i => {
+  try {
+    if (!i.guild || i.guild.id !== CFG.guildId) return;
+    if (i.isChatInputCommand() && i.commandName === 'painel-tickets') return publishTicketPanel(i);
+    if (i.isStringSelectMenu() && i.customId === 'ticket:type') return openTicket(i, i.values[0]);
+    if (i.isButton() && i.customId.startsWith('ticket:')) {
+      const action = i.customId.split(':')[1];
+      if (action === 'claim') return claimTicket(i);
+      if (action === 'close') return closeTicket(i);
+    }
+  } catch (err) {
+    logErr('Interação falhou:', err.message);
+    if (i.isRepliable() && !i.replied && !i.deferred) {
+      await i.reply({ content: 'Erro ao executar. Avise a administração.', flags: MessageFlags.Ephemeral }).catch(() => {});
+    } else if (i.isRepliable()) {
+      await i.followUp({ content: 'Erro ao executar. Avise a administração.', flags: MessageFlags.Ephemeral }).catch(() => {});
+    }
+  }
+});
+
+let running = false;
 async function cycle() {
   if (running) return;
   running = true;
   let failed = false;
-  try {
-    await syncGuild();
-  } catch (err) {
-    failed = true;
-    logErr('Sincronização falhou:', err.message);
-  }
-  try {
+  const step = async (name, fn) => {
+    try {
+      await fn();
+    } catch (err) {
+      failed = true;
+      logErr(name + ' falhou:', err.message);
+    }
+  };
+  await step('Configurações', loadState);
+  await step('Painel de tickets', () => ensurePanel(false));
+  await step('Canais de atendimento', scanManagedTickets);
+  await step('Inatividade de tickets', checkIdleTickets);
+  await step('Mensagens de tickets', deliverStaffMessages);
+  await step('Presença', flushPresence);
+  await step('Sincronização', syncGuild);
+  await step('Fila de ações', async () => {
     await recoverStale();
     await processActions();
-  } catch (err) {
-    failed = true;
-    logErr('Fila de ações falhou:', err.message);
-  }
-  try {
-    await processEmbeds();
-  } catch (err) {
-    failed = true;
-    logErr('Anúncios falharam:', err.message);
-  }
+  });
+  await step('Anúncios', processEmbeds);
   log(failed ? 'Ciclo concluído com erros.' : 'Ciclo concluído.');
   running = false;
-}
-
-const CYCLE_MS = Math.max(Number(process.env.CYCLE_INTERVAL_MS) || 300000, 60000);
-
-async function main() {
-  log('Bot iniciado. Ciclo a cada', CYCLE_MS / 1000, 'segundos.');
-  await cycle();
-  setInterval(cycle, CYCLE_MS);
 }
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('nexus-bot ativo');
 });
-server.listen(Number(process.env.PORT) || 3000, () => {
-  log('Servidor de saúde na porta', server.address().port);
-});
+server.listen(CFG.port, () => log('Servidor de saúde na porta', CFG.port));
 
 process.on('SIGTERM', () => {
   log('Encerrando por SIGTERM.');
   server.close();
+  client.destroy();
   process.exit(0);
 });
 process.on('unhandledRejection', err => logErr('Promessa rejeitada:', err && err.message ? err.message : err));
+client.on('error', err => logErr('Erro do cliente:', err.message));
+client.on('shardError', err => logErr('Erro de conexão:', err.message));
 
-main().catch(err => {
-  logErr('Execução abortada:', err.message);
+client.login(CFG.token).catch(err => {
+  logErr('Falha no login:', err.message);
   process.exit(1);
 });
