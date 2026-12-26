@@ -2,6 +2,7 @@
 const { REST, Routes, ChannelType, PermissionsBitField } = require('discord.js');
 const { createClient } = require('@supabase/supabase-js');
 const ws = require('ws');
+const http = require('http');
 
 function required(name) {
   const v = (process.env[name] || '').trim();
@@ -366,8 +367,17 @@ async function main() {
   setInterval(cycle, CYCLE_MS);
 }
 
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('nexus-bot ativo');
+});
+server.listen(Number(process.env.PORT) || 3000, () => {
+  log('Servidor de saúde na porta', server.address().port);
+});
+
 process.on('SIGTERM', () => {
   log('Encerrando por SIGTERM.');
+  server.close();
   process.exit(0);
 });
 process.on('unhandledRejection', err => logErr('Promessa rejeitada:', err && err.message ? err.message : err));
