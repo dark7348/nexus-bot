@@ -896,13 +896,7 @@ async function deliverStaffMessages() {
 
 async function registerCommands() {
   const guild = await client.guilds.fetch(CFG.guildId);
-  await guild.commands.set([
-    new SlashCommandBuilder()
-      .setName('painel-tickets')
-      .setDescription('Publica o painel de abertura de tickets')
-      .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
-      .toJSON()
-  ]);
+  await guild.commands.set([]);
 }
 
 client.once('ready', async c => {
