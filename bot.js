@@ -642,7 +642,10 @@ async function audit(category, text) {
   const cfg = state.settings.audit || {};
   if (!on('logs') || !SNOWFLAKE.test(cfg.channel_id || '')) return;
   const ch = client.channels.cache.get(cfg.channel_id);
-  if (!ch || !ch.isTextBased()) return;
+  if (!ch || !ch.isTextBased()) {
+    logErr('Canal de logs não encontrado ou sem permissão de visualização:', cfg.channel_id);
+    return;
+  }
   await ch.send({
     embeds: [new EmbedBuilder().setTitle(clip(category, 60)).setDescription(clip(text, 2000)).setTimestamp()],
     allowedMentions: { parse: [] }
