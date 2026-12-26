@@ -203,9 +203,153 @@ async function roleName(roleId) {
   return data ? data.name : roleId;
 }
 
+const STRUCT = new Set(['role_create', 'role_update', 'role_delete', 'channel_create', 'channel_update', 'channel_delete']);
+const DISCORD_CHANNEL_TYPE = { text: 0, support: 0, voice: 2, announcement: 5, stage: 13, forum: 15, category: 4 };
+const TEXT_LIKE = new Set(['text', 'support', 'announcement', 'forum']);
+
+function flagName(s) {
+  return s.split('_').map(w => w.charAt(0) + w.slice(1).toLowerCase()).join('');
+}
+function permsBits(list) {
+  const names = (Array.isArray(list) ? list : []).map(flagName).filter(n => PermissionsBitField.Flags[n] !== undefined);
+  return new PermissionsBitField(names).bitfield.toString();
+}
+function validHex(c) {
+  return /^#[0-9a-fA-F]{6}$/.test(c || '') ? c.toLowerCase() : null;
+}
+function colorInt(c) {
+  const v = validHex(c);
+  return v ? parseInt(v.slice(1), 16) : 0;
+}
+function channelName(name, type) {
+  const n = clip(name, 100) || 'canal';
+  return TEXT_LIKE.has(type) ? n.toLowerCase().replace(/\s+/g, '-') : n;
+}
+async function auditStruct(a, category, action) {
+  const r = await db.from('audit_logs').insert({
+    category,
+    action: clip(action, 200),
+    details: { actionId: a.id, kind: a.kind, targetId: a.target_id || null },
+    actor_id: a.actor_id || null,
+    actor_name: clip(a.actor_name, 100) || 'Painel'
+  });
+  if (r.error) logErr('Log não gravado:', r.error.message);
+}
+async function executeStructure(a, actor) {
+  const p = a.payload || {};
+  const reason = clip(actor + ': ' + (a.reason || 'Ação administrativa'), 512);
+
+  if (a.kind === 'role_create') {
+    const name = clip(p.name, 100);
+    if (!name) throw new Error('Nome do cargo ausente.');
+    const created = await api.post(Routes.guildRoles(CFG.guildId), {
+      body: { name, color: colorInt(p.color), permissions: permsBits(p.perms) },
+      reason
+    });
+    ok(await db.from('roles').upsert({
+      id: created.id,
+      name,
+      color: validHex(p.color) || '#71717a',
+      position: created.position || 0,
+      perms: Array.isArray(p.perms) ? p.perms : []
+    }));
+    await auditStruct(a, 'Cargos', 'Criou o cargo ' + name);
+    return;
+  }
+
+  if (a.kind === 'role_update') {
+    const roleId = a.target_id;
+    if (!SNOWFLAKE.test(roleId || '')) throw new Error('Cargo sem ID válido do Discord.');
+    const name = clip(p.name, 100);
+    const color = validHex(p.color);
+    const body = {};
+    if (name) body.name = name;
+    if (color) body.color = colorInt(color);
+    if (Array.isArray(p.perms)) body.permissions = permsBits(p.perms);
+    await api.patch(Routes.guildRole(CFG.guildId, roleId), { body, reason });
+    const upd = {};
+    if (name) upd.name = name;
+    if (color) upd.color = color;
+    if (Array.isArray(p.perms)) upd.perms = p.perms;
+    if (Object.keys(upd).length) ok(await db.from('roles').update(upd).eq('id', roleId));
+    await auditStruct(a, 'Cargos', 'Editou o cargo ' + (name || a.target_name || roleId));
+    return;
+  }
+
+  if (a.kind === 'role_delete') {
+    const roleId = a.target_id;
+    if (!SNOWFLAKE.test(roleId || '')) throw new Error('Cargo sem ID válido do Discord.');
+    await api.delete(Routes.guildRole(CFG.guildId, roleId), { reason });
+    ok(await db.from('roles').delete().eq('id', roleId));
+    await auditStruct(a, 'Cargos', 'Excluiu o cargo ' + (a.target_name || roleId));
+    return;
+  }
+
+  if (a.kind === 'channel_create') {
+    const type = Object.prototype.hasOwnProperty.call(DISCORD_CHANNEL_TYPE, p.type) ? p.type : null;
+    if (!type) throw new Error('Tipo de canal inválido.');
+    const name = channelName(p.name, type);
+    const body = { name, type: DISCORD_CHANNEL_TYPE[type] };
+    const parent = type !== 'category' && SNOWFLAKE.test(p.parent_id || '') ? p.parent_id : null;
+    if (parent) body.parent_id = parent;
+    const topic = TEXT_LIKE.has(type) && p.topic ? clip(p.topic, 200) : null;
+    if (topic) body.topic = topic;
+    const created = await api.post(Routes.guildChannels(CFG.guildId), { body, reason });
+    ok(await db.from('channels').upsert({
+      id: created.id,
+      name,
+      type,
+      category_id: parent,
+      topic,
+      position: created.position || 0
+    }));
+    await auditStruct(a, 'Canais', 'Criou ' + (type === 'category' ? 'a categoria ' : 'o canal ') + name);
+    return;
+  }
+
+  if (a.kind === 'channel_update') {
+    const chId = a.target_id;
+    if (!SNOWFLAKE.test(chId || '')) throw new Error('Canal sem ID válido do Discord.');
+    const cur = ok(await db.from('channels').select('type').eq('id', chId).maybeSingle());
+    const type = cur ? cur.type : (p.type || 'text');
+    const body = {};
+    const upd = {};
+    if (p.name) {
+      const n = channelName(p.name, type);
+      body.name = n;
+      upd.name = n;
+    }
+    if (TEXT_LIKE.has(type) && p.topic !== undefined) {
+      body.topic = clip(p.topic, 1024);
+      upd.topic = clip(p.topic, 200) || null;
+    }
+    if (type !== 'category' && p.parent_id !== undefined) {
+      const parent = SNOWFLAKE.test(p.parent_id || '') ? p.parent_id : null;
+      body.parent_id = parent;
+      upd.category_id = parent;
+    }
+    if (Object.keys(body).length) await api.patch(Routes.channel(chId), { body, reason });
+    if (Object.keys(upd).length) ok(await db.from('channels').update(upd).eq('id', chId));
+    await auditStruct(a, 'Canais', 'Editou o canal ' + (upd.name || a.target_name || chId));
+    return;
+  }
+
+  if (a.kind === 'channel_delete') {
+    const chId = a.target_id;
+    if (!SNOWFLAKE.test(chId || '')) throw new Error('Canal sem ID válido do Discord.');
+    await api.delete(Routes.channel(chId), { reason });
+    ok(await db.from('channels').delete().eq('id', chId));
+    await auditStruct(a, 'Canais', 'Excluiu o canal ' + (a.target_name || chId));
+    return;
+  }
+
+  throw new Error('Ação estrutural desconhecida: ' + a.kind);
+}
+
 async function executeAction(a) {
   const actor = clip(a.actor_name, 100) || 'Painel';
   const reason = clip(actor + ': ' + (a.reason || 'Ação administrativa'), 512);
+  if (STRUCT.has(a.kind)) return executeStructure(a, actor);
   if (!SNOWFLAKE.test(a.member_id || '')) throw new Error('Membro sem ID válido do Discord.');
 
   if (a.kind === 'role_add' || a.kind === 'role_remove') {
