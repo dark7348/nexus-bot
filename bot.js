@@ -232,7 +232,7 @@ async function checkIdleTickets() {
   if (!on('tickets')) return;
   const rules = ticketRules();
   const rows = ok(await db.from('tickets')
-    .select('id,channel_id,opener_id,last_sender_id,last_activity_at,warned_at')
+    .select('id,channel_id,opener_id,last_sender_id,last_activity_at,warned_at,type_id')
     .neq('status', 'Encerrado')
     .not('channel_id', 'is', null));
   const now = Date.now();
@@ -240,6 +240,7 @@ async function checkIdleTickets() {
     try {
       const ch = client.channels.cache.get(t.channel_id);
       if (!ch) continue;
+      if (!t.type_id && !isManagedChannel(ch, rules)) continue;
       const last = t.last_activity_at ? new Date(t.last_activity_at).getTime() : now;
       const idle = (now - last) / 60000;
       if (idle >= rules.idle) {
