@@ -1,6 +1,7 @@
 'use strict';
 const { REST, Routes, ChannelType, PermissionsBitField } = require('discord.js');
 const { createClient } = require('@supabase/supabase-js');
+const ws = require('ws');
 
 function required(name) {
   const v = (process.env[name] || '').trim();
@@ -18,7 +19,8 @@ const CFG = {
 if (!/^\d{17,20}$/.test(CFG.guildId)) throw new Error('GUILD_ID inválido.');
 
 const db = createClient(CFG.supabaseUrl, CFG.serviceKey, {
-  auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
+  auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+  realtime: { transport: ws }
 });
 const api = new REST({ version: '10' }).setToken(CFG.token);
 
