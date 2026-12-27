@@ -672,15 +672,51 @@ async function sendWelcome(member) {
   await ch.send({ content: text, allowedMentions: { users: [member.id] } }).catch(e => logErr('Boas-vindas falhou:', e.message));
 }
 
-async function automod(message) {
+const fold = s => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+const LEET = { '0': 'o', '1': 'i', '3': 'e', '4': 'a', '5': 's', '7': 't', '@': 'a', '$': 's', '!': 'i', '+': 't' };
+
+function unleet(s) {
+  return String(s || '').replace(/[013457@$!+]/g, c => LEET[c]);
+}
+
+function escapeRe(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function bannedHit(content, words) {
+  const banned = words.map(w => fold(unleet(w)).replace(/[^a-z]/g, '')).filter(Boolean);
+  if (!banned.length) return false;
+  const folded = fold(unleet(content));
+  const letters = folded.replace(/[^a-z]/g, '');
+  if (banned.some(w => letters.includes(w))) return true;
+  const tokens = folded.split(/[^a-z#*]+/).filter(Boolean);
+  for (let i = 0; i < tokens.length; i++) {
+    let joined = '';
+    for (let j = i; j < Math.min(tokens.length, i + 5); j++) {
+      joined += tokens[j];
+      if (!/[#*]/.test(joined)) continue;
+      const literal = joined.replace(/[#*]/g, '');
+      if (literal.length < 3) continue;
+      const pattern = joined
+        .split(/([#*]+)/)
+        .map(part => (/^[#*]+$/.test(part) ? '[a-z]{1,12}' : escapeRe(part)))
+        .join('');
+      const re = new RegExp('^' + pattern + '$');
+      if (banned.some(w => re.test(w))) return true;
+    }
+  }
+  return false;
+}
+
+async function automod(message, editing) {
   if (!on('automod')) return;
   const cfg = state.settings.automod || {};
   const content = message.content || '';
-  const low = content.toLowerCase();
   let reason = null;
   if (cfg.block_invites !== false && INVITE.test(content)) reason = 'Convite de outro servidor';
-  if (!reason && (cfg.words || []).some(w => w && low.includes(w))) reason = 'Palavra proibida';
-  if (!reason) {
+  if (!reason && bannedHit(content, cfg.words || [])) reason = 'Palavra proibida';
+  if (!reason && !editing) {
     const now = Date.now();
     const limit = cfg.spam_limit || 5;
     const win = (cfg.spam_seconds || 5) * 1000;
@@ -694,20 +730,27 @@ async function automod(message) {
   }
   if (!reason) return;
   await message.delete().catch(e => logErr('Mensagem não apagada:', e.message));
+  let punished = true;
   if (reason === 'Spam' && message.member) {
-    await message.member.timeout(5 * 60000, 'AutoMod: spam').catch(e => logErr('Timeout falhou:', e.message));
+    punished = await message.member.timeout(5 * 60000, 'AutoMod: spam')
+      .then(() => true)
+      .catch(e => {
+        logErr('Timeout do AutoMod falhou:', e.message);
+        return false;
+      });
   }
+  const label = reason === 'Spam' && !punished ? 'Spam (timeout não aplicado)' : reason;
   const r = await db.from('mod_logs').insert({
     type: reason === 'Spam' ? 'Timeout' : 'Advertência',
     target_id: message.author.id,
     target_name: clip(message.author.username, 100),
     mod_id: null,
     mod_name: 'AutoMod',
-    reason: clip(reason + ' em #' + (message.channel.name || '?'), 500),
-    status: reason === 'Spam' ? 'Ativo' : 'Registrado'
+    reason: clip(label + ' em #' + (message.channel.name || '?'), 500),
+    status: reason === 'Spam' && punished ? 'Ativo' : 'Registrado'
   });
   if (r.error) logErr('Log do AutoMod não gravado:', r.error.message);
-  await audit('AutoMod', reason + ' de ' + message.author.username + ' em #' + (message.channel.name || '?'));
+  await audit('AutoMod', label + ' de ' + message.author.username + ' em #' + (message.channel.name || '?'));
 }
 
 const TICKET_MAX_TYPES = 25;
@@ -1019,6 +1062,18 @@ client.on('messageCreate', async message => {
     }
   } catch (err) {
     logErr('Processamento de mensagem falhou:', err.message);
+  }
+});
+
+client.on('messageUpdate', async (oldMessage, newMessage) => {
+  try {
+    const m = newMessage.partial ? await newMessage.fetch() : newMessage;
+    if (!m.guild || m.guild.id !== CFG.guildId || m.author.bot) return;
+    if (m.member && !m.member.permissions.has(PermissionFlagsBits.ManageMessages)) {
+      await automod(m, true);
+    }
+  } catch (err) {
+    logErr('Edição não analisada:', err.message);
   }
 });
 
