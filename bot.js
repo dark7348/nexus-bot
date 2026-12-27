@@ -709,29 +709,96 @@ function bannedHit(content, words) {
   return false;
 }
 
-async function automod(message, editing) {
+async function logMod(message, type, reason, status) {
+  const r = await db.from('mod_logs').insert({
+    type,
+    target_id: message.author.id,
+    target_name: clip(message.author.username, 100),
+    mod_id: null,
+    mod_name: 'AutoMod',
+    reason: clip(reason + ' em #' + (message.channel.name || '?'), 500),
+    status
+  });
+  if (r.error) logErr('Log do AutoMod não gravado:', r.error.message);
+}
+
+async function warnRoleIds() {
+  const rows = ok(await db.from('roles').select('id,name'));
+  const map = {};
+  for (const n of [1, 2, 3]) {
+    const want = fold('Advertência ' + n + '/3');
+    const hit = rows.find(r => fold(r.name) === want);
+    if (hit) map[n] = hit.id;
+  }
+  return map;
+}
+
+async function warnCount(memberId) {
+  const r = await db.from('mod_logs')
+    .select('id', { count: 'exact', head: true })
+    .eq('target_id', memberId)
+    .eq('type', 'Advertência')
+    .eq('mod_name', 'AutoMod');
+  if (r.error) throw r.error;
+  return r.count || 0;
+}
+
+async function applyWarning(message, reasonLabel) {
+  const member = message.member;
+  const prior = await warnCount(message.author.id);
+  const shown = prior + 1;
+  const n = Math.min(shown, 3);
+  const roles = await warnRoleIds();
+  if (!roles[1] || !roles[2] || !roles[3]) {
+    logErr('Cargos de advertência ausentes: crie Advertência 1/3, 2/3 e 3/3 no Discord.');
+  }
+  if (member) {
+    const others = Object.entries(roles)
+      .filter(([k]) => Number(k) !== n)
+      .map(([, id]) => id)
+      .filter(id => member.roles.cache.has(id));
+    if (others.length) await member.roles.remove(others, 'AutoMod: atualiza advertência').catch(e => logErr('Remoção de advertência falhou:', e.message));
+    if (roles[n] && !member.roles.cache.has(roles[n])) {
+      await member.roles.add(roles[n], 'AutoMod: advertência ' + n + '/3').catch(e => logErr('Cargo de advertência falhou:', e.message));
+    }
+    if (n < 3) {
+      await member.timeout(3 * 60000, 'AutoMod: ' + reasonLabel).catch(e => logErr('Timeout de advertência falhou:', e.message));
+    } else {
+      await member.kick('AutoMod: 3ª advertência').catch(e => logErr('Expulsão por advertência falhou:', e.message));
+      await db.from('members').update({ active: false, status: 'offline' }).eq('id', message.author.id);
+    }
+  }
+  const status = n < 3 ? 'Ativo' : 'Concluído';
+  await logMod(message, 'Advertência', reasonLabel + ' (advertência ' + shown + '/3)', status);
+  await audit('AutoMod', reasonLabel + ' de ' + message.author.username + ' (advertência ' + n + '/3) em #' + (message.channel.name || '?'));
+}
+
+async function automodCore(message, editing) {
   if (!on('automod')) return;
   const cfg = state.settings.automod || {};
   const content = message.content || '';
-  let reason = null;
-  if (cfg.block_invites !== false && INVITE.test(content)) reason = 'Convite de outro servidor';
-  if (!reason && bannedHit(content, cfg.words || [])) reason = 'Palavra proibida';
-  if (!reason && !editing) {
-    const now = Date.now();
-    const limit = cfg.spam_limit || 5;
-    const win = (cfg.spam_seconds || 5) * 1000;
-    const arr = (state.spam.get(message.author.id) || []).filter(t => now - t < win);
-    arr.push(now);
-    state.spam.set(message.author.id, arr);
-    if (arr.length >= limit) {
-      reason = 'Spam';
-      state.spam.delete(message.author.id);
-    }
+  if (cfg.block_invites !== false && INVITE.test(content)) {
+    await message.delete().catch(e => logErr('Mensagem não apagada:', e.message));
+    await applyWarning(message, 'Convite de outro servidor');
+    return;
   }
-  if (!reason) return;
+  if (bannedHit(content, cfg.words || [])) {
+    await message.delete().catch(e => logErr('Mensagem não apagada:', e.message));
+    await applyWarning(message, 'Palavra proibida');
+    return;
+  }
+  if (editing) return;
+  const now = Date.now();
+  const limit = cfg.spam_limit || 5;
+  const win = (cfg.spam_seconds || 5) * 1000;
+  const arr = (state.spam.get(message.author.id) || []).filter(t => now - t < win);
+  arr.push(now);
+  state.spam.set(message.author.id, arr);
+  if (arr.length < limit) return;
+  state.spam.delete(message.author.id);
   await message.delete().catch(e => logErr('Mensagem não apagada:', e.message));
   let punished = true;
-  if (reason === 'Spam' && message.member) {
+  if (message.member) {
     punished = await message.member.timeout(5 * 60000, 'AutoMod: spam')
       .then(() => true)
       .catch(e => {
@@ -739,18 +806,17 @@ async function automod(message, editing) {
         return false;
       });
   }
-  const label = reason === 'Spam' && !punished ? 'Spam (timeout não aplicado)' : reason;
-  const r = await db.from('mod_logs').insert({
-    type: reason === 'Spam' ? 'Timeout' : 'Advertência',
-    target_id: message.author.id,
-    target_name: clip(message.author.username, 100),
-    mod_id: null,
-    mod_name: 'AutoMod',
-    reason: clip(label + ' em #' + (message.channel.name || '?'), 500),
-    status: reason === 'Spam' && punished ? 'Ativo' : 'Registrado'
-  });
-  if (r.error) logErr('Log do AutoMod não gravado:', r.error.message);
+  const label = punished ? 'Spam' : 'Spam (timeout não aplicado)';
+  await logMod(message, 'Timeout', label, punished ? 'Ativo' : 'Registrado');
   await audit('AutoMod', label + ' de ' + message.author.username + ' em #' + (message.channel.name || '?'));
+}
+
+let autoQueue = Promise.resolve();
+function automod(message, editing) {
+  autoQueue = autoQueue
+    .then(() => automodCore(message, editing))
+    .catch(e => logErr('AutoMod falhou:', e.message));
+  return autoQueue;
 }
 
 const TICKET_MAX_TYPES = 25;
