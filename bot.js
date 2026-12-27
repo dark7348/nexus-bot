@@ -4,7 +4,8 @@ const ws = require('ws');
 const {
   Client, GatewayIntentBits, REST, Routes, ChannelType, PermissionFlagsBits,
   PermissionsBitField, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle,
-  SlashCommandBuilder, MessageFlags, StringSelectMenuBuilder, StringSelectMenuOptionBuilder
+  SlashCommandBuilder, MessageFlags, StringSelectMenuBuilder, StringSelectMenuOptionBuilder,
+  ModalBuilder, TextInputBuilder, TextInputStyle
 } = require('discord.js');
 const { createClient } = require('@supabase/supabase-js');
 
@@ -1003,6 +1004,72 @@ async function deliverStaffMessages() {
   }
 }
 
+const verifyAttempts = new Map();
+
+async function publishVerifyPanels() {
+  const rows = ok(await db.from('verify_panels').select('*').eq('status', 'pendente').limit(10));
+  for (const p of rows) {
+    try {
+      const ch = client.channels.cache.get(p.channel_id);
+      if (!ch || !ch.isTextBased()) throw new Error('Canal inválido ou sem permissão de visualização.');
+      const embed = new EmbedBuilder()
+        .setTitle(clip(p.title || p.name, 256))
+        .setDescription(clip(p.description || 'Clique no botão e informe o código.', 4000))
+        .setColor(validHex(p.color) ? parseInt(p.color.slice(1), 16) : 0x8b5cf6);
+      if (p.footer) embed.setFooter({ text: clip(p.footer, 2048) });
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('verify:' + p.id).setLabel('Verificar').setStyle(ButtonStyle.Success)
+      );
+      const msg = await ch.send({ embeds: [embed], components: [row], allowedMentions: { parse: [] } });
+      ok(await db.from('verify_panels').update({ status: 'enviado', message_id: msg.id, error: null }).eq('id', p.id));
+      log('Painel de verificação enviado:', p.id);
+    } catch (err) {
+      logErr('Painel de verificação falhou:', p.id, err.message);
+      await db.from('verify_panels').update({ status: 'erro', error: clip(err.message, 500) }).eq('id', p.id);
+    }
+  }
+}
+
+async function verifyButton(i) {
+  const id = i.customId.split(':')[1];
+  const modal = new ModalBuilder().setCustomId('verify_modal:' + id).setTitle('Verificação');
+  modal.addComponents(
+    new ActionRowBuilder().addComponents(
+      new TextInputBuilder()
+        .setCustomId('code')
+        .setLabel('Código')
+        .setStyle(TextInputStyle.Short)
+        .setRequired(true)
+        .setMaxLength(64)
+    )
+  );
+  return i.showModal(modal);
+}
+
+async function verifySubmit(i) {
+  const id = i.customId.split(':')[1];
+  await i.deferReply({ flags: MessageFlags.Ephemeral });
+  const key = i.user.id;
+  const now = Date.now();
+  const hist = (verifyAttempts.get(key) || []).filter(t => now - t < 600000);
+  if (hist.length >= 5) return i.editReply('Muitas tentativas. Aguarde 10 minutos.');
+  if (!/^\d+$/.test(id)) return i.editReply('Este painel não está disponível.');
+  const p = ok(await db.from('verify_panels').select('*').eq('id', id).maybeSingle());
+  if (!p || p.status !== 'enviado') return i.editReply('Este painel não está disponível.');
+  const typed = clip(i.fields.getTextInputValue('code'), 64);
+  if (typed.toLowerCase() !== String(p.code).toLowerCase()) {
+    hist.push(now);
+    verifyAttempts.set(key, hist);
+    return i.editReply('Código inválido.');
+  }
+  verifyAttempts.delete(key);
+  const member = await i.guild.members.fetch(i.user.id);
+  if (member.roles.cache.has(p.role_id)) return i.editReply('Você já está verificado.');
+  await member.roles.add(p.role_id, 'Verificação por painel ' + p.name);
+  await audit('Verificação', i.user.username + ' verificou-se pelo painel ' + p.name);
+  return i.editReply('Verificado. O cargo foi aplicado.');
+}
+
 async function registerCommands() {
   const guild = await client.guilds.fetch(CFG.guildId);
   await guild.commands.set([]);
@@ -1148,6 +1215,8 @@ client.on('interactionCreate', async i => {
     if (!i.guild || i.guild.id !== CFG.guildId) return;
     if (i.isChatInputCommand() && i.commandName === 'painel-tickets') return publishTicketPanel(i);
     if (i.isStringSelectMenu() && i.customId === 'ticket:type') return openTicket(i, i.values[0]);
+    if (i.isButton() && i.customId.startsWith('verify:')) return verifyButton(i);
+    if (i.isModalSubmit() && i.customId.startsWith('verify_modal:')) return verifySubmit(i);
     if (i.isButton() && i.customId.startsWith('ticket:')) {
       const action = i.customId.split(':')[1];
       if (action === 'claim') return claimTicket(i);
@@ -1187,6 +1256,7 @@ async function cycle() {
     await recoverStale();
     await processActions();
   });
+  await step('Painéis de verificação', publishVerifyPanels);
   await step('Anúncios', processEmbeds);
   log(failed ? 'Ciclo concluído com erros.' : 'Ciclo concluído.');
   running = false;
