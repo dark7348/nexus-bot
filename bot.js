@@ -1010,8 +1010,14 @@ async function publishVerifyPanels() {
   const rows = ok(await db.from('verify_panels').select('*').eq('status', 'pendente').limit(10));
   for (const p of rows) {
     try {
-      const ch = client.channels.cache.get(p.channel_id);
-      if (!ch || !ch.isTextBased()) throw new Error('Canal inválido ou sem permissão de visualização.');
+      let target;
+      if (p.target_type === 'member') {
+        target = await client.users.fetch(p.member_id).catch(() => null);
+        if (!target) throw new Error('Membro não encontrado.');
+      } else {
+        target = client.channels.cache.get(p.channel_id);
+        if (!target || !target.isTextBased()) throw new Error('Canal inválido ou sem permissão de visualização.');
+      }
       const embed = new EmbedBuilder()
         .setTitle(clip(p.title || p.name, 256))
         .setDescription(clip(p.description || 'Clique no botão e informe o código.', 4000))
@@ -1020,7 +1026,8 @@ async function publishVerifyPanels() {
       const row = new ActionRowBuilder().addComponents(
         new ButtonBuilder().setCustomId('verify:' + p.id).setLabel('Verificar').setStyle(ButtonStyle.Success)
       );
-      const msg = await ch.send({ embeds: [embed], components: [row], allowedMentions: { parse: [] } });
+      const msg = await target.send({ embeds: [embed], components: [row], allowedMentions: { parse: [] } })
+        .catch(e => { throw new Error('Envio falhou (privado fechado?): ' + e.message); });
       ok(await db.from('verify_panels').update({ status: 'enviado', message_id: msg.id, error: null }).eq('id', p.id));
       log('Painel de verificação enviado:', p.id);
     } catch (err) {
@@ -1063,7 +1070,9 @@ async function verifySubmit(i) {
     return i.editReply('Código inválido.');
   }
   verifyAttempts.delete(key);
-  const member = await i.guild.members.fetch(i.user.id);
+  const guild = client.guilds.cache.get(CFG.guildId);
+  if (!guild) return i.editReply('Servidor indisponível no momento.');
+  const member = await guild.members.fetch(i.user.id);
   if (member.roles.cache.has(p.role_id)) return i.editReply('Você já está verificado.');
   await member.roles.add(p.role_id, 'Verificação por painel ' + p.name);
   await audit('Verificação', i.user.username + ' verificou-se pelo painel ' + p.name);
@@ -1212,7 +1221,12 @@ client.on('messageUpdate', async (oldMessage, newMessage) => {
 
 client.on('interactionCreate', async i => {
   try {
-    if (!i.guild || i.guild.id !== CFG.guildId) return;
+    if (!i.guild) {
+      if (i.isButton() && i.customId.startsWith('verify:')) return verifyButton(i);
+      if (i.isModalSubmit() && i.customId.startsWith('verify_modal:')) return verifySubmit(i);
+      return;
+    }
+    if (i.guild.id !== CFG.guildId) return;
     if (i.isChatInputCommand() && i.commandName === 'painel-tickets') return publishTicketPanel(i);
     if (i.isStringSelectMenu() && i.customId === 'ticket:type') return openTicket(i, i.values[0]);
     if (i.isButton() && i.customId.startsWith('verify:')) return verifyButton(i);
