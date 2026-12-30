@@ -233,7 +233,7 @@ async function checkIdleTickets() {
   if (!on('tickets')) return;
   const rules = ticketRules();
   const rows = ok(await db.from('tickets')
-    .select('id,channel_id,opener_id,last_sender_id,last_activity_at,warned_at,type_id')
+    .select('id,channel_id,opener_id,last_sender_id,last_activity_at,warned_at,type_id,source')
     .neq('status', 'Encerrado')
     .not('channel_id', 'is', null));
   const now = Date.now();
@@ -241,6 +241,7 @@ async function checkIdleTickets() {
     try {
       const ch = client.channels.cache.get(t.channel_id);
       if (!ch) continue;
+      if (t.source === 'menu') continue;
       if (!t.type_id && !isManagedChannel(ch, rules)) continue;
       const last = t.last_activity_at ? new Date(t.last_activity_at).getTime() : now;
       const idle = (now - last) / 60000;
@@ -1079,6 +1080,217 @@ async function verifySubmit(i) {
   return i.editReply('Verificado. O cargo foi aplicado.');
 }
 
+
+function menuCfg() {
+  const c = state.settings.ticket_menu || {};
+  const types = (Array.isArray(c.types) ? c.types : []).filter(t => t && clip(t.label, 80) && clip(t.id, 20)).slice(0, 5);
+  return Object.assign({}, c, { types });
+}
+
+function isStaffFor(member, cfg) {
+  if (!member) return false;
+  if (member.permissions.has(PermissionFlagsBits.Administrator)) return true;
+  return SNOWFLAKE.test(cfg.staff_role_id || '') && member.roles.cache.has(cfg.staff_role_id);
+}
+
+async function ensureMenuPanel(force) {
+  const cfg = menuCfg();
+  if (!SNOWFLAKE.test(cfg.channel_id || '') || !cfg.types.length || !SNOWFLAKE.test(cfg.category_id || '') || !SNOWFLAKE.test(cfg.staff_role_id || '')) return;
+  const hash = JSON.stringify([cfg.channel_id, cfg.title, cfg.description, cfg.color, cfg.footer, cfg.types]);
+  const prev = state.settings.ticket_menu_state || {};
+  if (!force && prev.hash === hash && prev.message_id) return;
+  const ch = client.channels.cache.get(cfg.channel_id);
+  if (!ch || !ch.isTextBased()) return;
+  if (prev.message_id && prev.channel_id) {
+    const old = client.channels.cache.get(prev.channel_id);
+    if (old && old.isTextBased()) await old.messages.delete(prev.message_id).catch(() => {});
+  }
+  const embed = new EmbedBuilder()
+    .setTitle(clip(cfg.title || 'Atendimento', 256))
+    .setDescription(clip(cfg.description || 'Escolha um tipo de atendimento.', 4000))
+    .setColor(validHex(cfg.color) ? parseInt(cfg.color.slice(1), 16) : 0x8b5cf6);
+  if (cfg.footer) embed.setFooter({ text: clip(cfg.footer, 2048) });
+  const menu = new StringSelectMenuBuilder()
+    .setCustomId('tmenu:type')
+    .setPlaceholder('Escolha o tipo de atendimento')
+    .addOptions(cfg.types.map(t => new StringSelectMenuOptionBuilder()
+      .setLabel(clip(t.label, 100))
+      .setValue(String(t.id))
+      .setDescription(clip(t.description || 'Abrir ticket', 100))));
+  const msg = await ch.send({ embeds: [embed], components: [new ActionRowBuilder().addComponents(menu)], allowedMentions: { parse: [] } });
+  const value = { message_id: msg.id, channel_id: ch.id, hash };
+  ok(await db.from('bot_settings').upsert({ key: 'ticket_menu_state', value, updated_at: stamp() }));
+  state.settings.ticket_menu_state = value;
+  log('Painel de tickets (menu) publicado em', ch.name);
+}
+
+async function openMenuTicketFor(userId) {
+  return ok(await db.from('tickets').select('id,channel_id').eq('opener_id', userId).eq('source', 'menu').neq('status', 'Encerrado').limit(1));
+}
+
+async function menuSelectType(i) {
+  const cfg = menuCfg();
+  const type = cfg.types.find(t => String(t.id) === i.values[0]);
+  if (!type) return i.reply({ content: 'Este tipo não está disponível.', flags: MessageFlags.Ephemeral });
+  const open = await openMenuTicketFor(i.user.id);
+  if (open.length) return i.reply({ content: 'Você já tem um ticket aberto: <#' + open[0].channel_id + '>.', flags: MessageFlags.Ephemeral });
+  const modal = new ModalBuilder().setCustomId('tmenu:reason:' + type.id).setTitle(clip(type.label, 45));
+  modal.addComponents(new ActionRowBuilder().addComponents(
+    new TextInputBuilder().setCustomId('reason').setLabel('Motivo do ticket').setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(500)
+  ));
+  return i.showModal(modal);
+}
+
+async function menuCreateTicket(i, typeId) {
+  const cfg = menuCfg();
+  const type = cfg.types.find(t => String(t.id) === typeId);
+  if (!type) return i.reply({ content: 'Este tipo não está disponível.', flags: MessageFlags.Ephemeral });
+  await i.deferReply({ flags: MessageFlags.Ephemeral });
+  const open = await openMenuTicketFor(i.user.id);
+  if (open.length) return i.editReply('Você já tem um ticket aberto: <#' + open[0].channel_id + '>.');
+  const reason = clip(i.fields.getTextInputValue('reason'), 500);
+  const base = clip(i.user.username, 30).toLowerCase().replace(/[^a-z0-9-]/g, '-') || 'usuario';
+  const channel = await i.guild.channels.create({
+    name: clip('ticket-' + base + '-' + Date.now().toString(36).slice(-4), 100),
+    type: ChannelType.GuildText,
+    parent: cfg.category_id,
+    permissionOverwrites: [
+      { id: i.guild.id, deny: [PermissionFlagsBits.ViewChannel] },
+      { id: i.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
+      { id: cfg.staff_role_id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
+      { id: client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.ManageChannels] }
+    ],
+    reason: 'Ticket de ' + i.user.username
+  });
+  const row = ok(await db.from('tickets').insert({
+    title: clip(type.label + ' de ' + i.user.username, 200),
+    user_name: clip(i.user.username, 100),
+    user_id: i.user.id,
+    opener_id: i.user.id,
+    category: clip(type.label, 60),
+    priority: 'Média',
+    status: 'Aberto',
+    staff_name: 'Não atribuído',
+    channel_id: channel.id,
+    type_id: String(type.id),
+    source: 'menu',
+    reason,
+    last_activity_at: stamp()
+  }).select('id,channel_id,opener_id,staff_name,status,type_id,reason').single());
+  state.ticketChannels.set(channel.id, row);
+  const embed = new EmbedBuilder()
+    .setTitle('Ticket: ' + clip(type.label, 200))
+    .setDescription('**Motivo:** ' + reason)
+    .addFields(
+      { name: 'Aberto por', value: '<@' + i.user.id + '>', inline: true },
+      { name: 'Assumido por', value: 'Ninguém ainda', inline: true }
+    )
+    .setColor(0x8b5cf6);
+  const buttons = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('tmenu:claim:' + row.id).setLabel('Assumir').setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId('tmenu:close:' + row.id).setLabel('Fechar').setStyle(ButtonStyle.Danger)
+  );
+  await channel.send({
+    content: '<@' + i.user.id + '> <@&' + cfg.staff_role_id + '>',
+    embeds: [embed],
+    components: [buttons],
+    allowedMentions: { users: [i.user.id], roles: [cfg.staff_role_id] }
+  });
+  await audit('Tickets', 'Ticket ' + type.label + ' aberto por ' + i.user.username + ' em #' + channel.name);
+  return i.editReply('Ticket criado: <#' + channel.id + '>');
+}
+
+async function menuClaim(i, ticketId) {
+  const cfg = menuCfg();
+  if (!isStaffFor(i.member, cfg)) return i.reply({ content: 'Somente a equipe pode assumir tickets.', flags: MessageFlags.Ephemeral });
+  const row = ok(await db.from('tickets').select('id,status,staff_id').eq('id', ticketId).maybeSingle());
+  if (!row || row.status === 'Encerrado') return i.reply({ content: 'Este ticket não está mais aberto.', flags: MessageFlags.Ephemeral });
+  if (row.staff_id && row.staff_id !== i.user.id) return i.reply({ content: 'Este ticket já foi assumido por outro membro.', flags: MessageFlags.Ephemeral });
+  const name = clip(i.member.displayName || i.user.username, 100);
+  ok(await db.from('tickets').update({ staff_id: i.user.id, staff_name: name, status: 'Em andamento' }).eq('id', ticketId));
+  const old = i.message.embeds[0];
+  const embed = EmbedBuilder.from(old).setFields(
+    { name: 'Aberto por', value: old.fields[0].value, inline: true },
+    { name: 'Assumido por', value: '<@' + i.user.id + '>', inline: true }
+  );
+  await i.update({ embeds: [embed], components: i.message.components });
+  await audit('Tickets', name + ' assumiu o ticket #' + i.channel.name);
+}
+
+async function menuClose(i, ticketId) {
+  const cfg = menuCfg();
+  const row = ok(await db.from('tickets').select('*').eq('id', ticketId).maybeSingle());
+  if (!row || row.status === 'Encerrado') return i.reply({ content: 'Este ticket já está encerrado.', flags: MessageFlags.Ephemeral });
+  if (!isStaffFor(i.member, cfg) && i.user.id !== row.opener_id) {
+    return i.reply({ content: 'Somente o autor do ticket ou a equipe pode fechá-lo.', flags: MessageFlags.Ephemeral });
+  }
+  ok(await db.from('tickets').update({ status: 'Encerrado', closed_at: stamp(), closed_by: clip(i.user.username, 100) }).eq('id', ticketId));
+  state.ticketChannels.delete(i.channelId);
+  const logsCh = SNOWFLAKE.test(cfg.logs_channel_id || '') ? client.channels.cache.get(cfg.logs_channel_id) : null;
+  if (logsCh && logsCh.isTextBased()) {
+    await logsCh.send({
+      embeds: [new EmbedBuilder()
+        .setTitle('Ticket encerrado')
+        .setColor(0x8b5cf6)
+        .addFields(
+          { name: 'Tipo', value: clip(row.category || '-', 100), inline: true },
+          { name: 'Aberto por', value: row.opener_id ? '<@' + row.opener_id + '>' : '-', inline: true },
+          { name: 'Assumido por', value: clip(row.staff_name || 'Ninguém', 100), inline: true },
+          { name: 'Fechado por', value: clip(i.user.username, 100), inline: true },
+          { name: 'Motivo', value: clip(row.reason || '-', 1000) }
+        )
+        .setTimestamp()],
+      allowedMentions: { parse: [] }
+    }).catch(e => logErr('Log de ticket falhou:', e.message));
+  }
+  if (row.opener_id) {
+    const user = await client.users.fetch(row.opener_id).catch(() => null);
+    if (user) {
+      const rate = new StringSelectMenuBuilder()
+        .setCustomId('tmenu:rate:' + ticketId)
+        .setPlaceholder('Avalie o atendimento')
+        .addOptions([1, 2, 3, 4, 5].map(n => new StringSelectMenuOptionBuilder()
+          .setLabel(n + (n === 1 ? ' estrela' : ' estrelas'))
+          .setValue(String(n))));
+      const who = row.staff_name && row.staff_name !== 'Não atribuído' ? row.staff_name : 'quem atendeu';
+      await user.send({
+        content: 'Seu ticket foi encerrado. Como você avalia o atendimento de ' + who + '?',
+        components: [new ActionRowBuilder().addComponents(rate)]
+      }).catch(e => logErr('Avaliação não enviada:', e.message));
+    }
+  }
+  await i.reply({ content: 'Ticket encerrado. O canal será removido em 5 segundos.' });
+  await audit('Tickets', 'Ticket encerrado em #' + i.channel.name + ' por ' + i.user.username);
+  setTimeout(() => {
+    i.channel.delete('Ticket encerrado').catch(e => logErr('Canal de ticket não removido:', e.message));
+  }, 5000);
+}
+
+async function menuRate(i, ticketId) {
+  const rating = Number(i.values[0]);
+  const row = ok(await db.from('tickets').select('id,rating,staff_name,opener_id').eq('id', ticketId).maybeSingle());
+  if (!row) return i.update({ content: 'Avaliação indisponível.', components: [] });
+  if (row.rating) return i.update({ content: 'Você já avaliou este atendimento.', components: [] });
+  ok(await db.from('tickets').update({ rating }).eq('id', ticketId));
+  const cfg = menuCfg();
+  const ev = SNOWFLAKE.test(cfg.eval_channel_id || '') ? client.channels.cache.get(cfg.eval_channel_id) : null;
+  if (ev && ev.isTextBased()) {
+    await ev.send({
+      embeds: [new EmbedBuilder()
+        .setTitle('Avaliação de atendimento')
+        .setColor(0x8b5cf6)
+        .addFields(
+          { name: 'Staff', value: clip(row.staff_name || 'Ninguém', 100), inline: true },
+          { name: 'Nota', value: '\u2605'.repeat(rating) + '\u2606'.repeat(5 - rating), inline: true },
+          { name: 'Cliente', value: '<@' + row.opener_id + '>', inline: true }
+        )
+        .setTimestamp()],
+      allowedMentions: { parse: [] }
+    }).catch(e => logErr('Avaliação não publicada:', e.message));
+  }
+  return i.update({ content: 'Obrigado pela avaliação!', components: [] });
+}
+
 async function registerCommands() {
   const guild = await client.guilds.fetch(CFG.guildId);
   await guild.commands.set([]);
@@ -1224,6 +1436,7 @@ client.on('interactionCreate', async i => {
     if (!i.guild) {
       if (i.isButton() && i.customId.startsWith('verify:')) return verifyButton(i);
       if (i.isModalSubmit() && i.customId.startsWith('verify_modal:')) return verifySubmit(i);
+      if (i.isStringSelectMenu() && i.customId.startsWith('tmenu:rate:')) return menuRate(i, i.customId.split(':')[2]);
       return;
     }
     if (i.guild.id !== CFG.guildId) return;
@@ -1231,6 +1444,10 @@ client.on('interactionCreate', async i => {
     if (i.isStringSelectMenu() && i.customId === 'ticket:type') return openTicket(i, i.values[0]);
     if (i.isButton() && i.customId.startsWith('verify:')) return verifyButton(i);
     if (i.isModalSubmit() && i.customId.startsWith('verify_modal:')) return verifySubmit(i);
+    if (i.isStringSelectMenu() && i.customId === 'tmenu:type') return menuSelectType(i);
+    if (i.isModalSubmit() && i.customId.startsWith('tmenu:reason:')) return menuCreateTicket(i, i.customId.split(':')[2]);
+    if (i.isButton() && i.customId.startsWith('tmenu:claim:')) return menuClaim(i, i.customId.split(':')[2]);
+    if (i.isButton() && i.customId.startsWith('tmenu:close:')) return menuClose(i, i.customId.split(':')[2]);
     if (i.isButton() && i.customId.startsWith('ticket:')) {
       const action = i.customId.split(':')[1];
       if (action === 'claim') return claimTicket(i);
@@ -1261,6 +1478,7 @@ async function cycle() {
   };
   await step('Configurações', loadState);
   await step('Painel de tickets', () => ensurePanel(false));
+  await step('Menu de tickets', () => ensureMenuPanel(false));
   await step('Canais de atendimento', scanManagedTickets);
   await step('Inatividade de tickets', checkIdleTickets);
   await step('Mensagens de tickets', deliverStaffMessages);
