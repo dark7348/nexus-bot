@@ -5,7 +5,7 @@ const {
   Client, GatewayIntentBits, REST, Routes, ChannelType, PermissionFlagsBits,
   PermissionsBitField, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle,
   SlashCommandBuilder, MessageFlags, StringSelectMenuBuilder, StringSelectMenuOptionBuilder,
-  ModalBuilder, TextInputBuilder, TextInputStyle
+  ModalBuilder, TextInputBuilder, TextInputStyle, AttachmentBuilder
 } = require('discord.js');
 const { createClient } = require('@supabase/supabase-js');
 
@@ -1217,6 +1217,27 @@ async function menuClaim(i, ticketId) {
   await audit('Tickets', name + ' assumiu o ticket #' + i.channel.name);
 }
 
+async function buildTranscript(channel) {
+  const all = [];
+  let before;
+  for (let page = 0; page < 10; page++) {
+    const batch = await channel.messages.fetch({ limit: 100, before });
+    if (!batch.size) break;
+    all.push(...batch.values());
+    before = batch.last().id;
+    if (batch.size < 100) break;
+  }
+  all.reverse();
+  return all.map(m => {
+    const time = m.createdAt.toISOString().replace('T', ' ').slice(0, 19);
+    const author = (m.author ? (m.author.bot ? '[BOT] ' : '') + m.author.username : 'desconhecido');
+    const content = m.content || '';
+    const files = m.attachments.size ? ' [anexos: ' + [...m.attachments.values()].map(x => x.url).join(', ') + ']' : '';
+    const embeds = m.embeds.length ? ' [embed]' : '';
+    return '[' + time + '] ' + author + ': ' + content + files + embeds;
+  }).join('\n');
+}
+
 async function menuClose(i, ticketId) {
   const cfg = menuCfg();
   const row = ok(await db.from('tickets').select('*').eq('id', ticketId).maybeSingle());
@@ -1226,8 +1247,16 @@ async function menuClose(i, ticketId) {
   }
   ok(await db.from('tickets').update({ status: 'Encerrado', closed_at: stamp(), closed_by: clip(i.user.username, 100) }).eq('id', ticketId));
   state.ticketChannels.delete(i.channelId);
+  await i.reply({ content: 'Ticket encerrado. Gerando o transcript e removendo o canal em 5 segundos.' });
+  await audit('Tickets', 'Ticket encerrado em #' + i.channel.name + ' por ' + i.user.username);
+
   const logsCh = SNOWFLAKE.test(cfg.logs_channel_id || '') ? client.channels.cache.get(cfg.logs_channel_id) : null;
   if (logsCh && logsCh.isTextBased()) {
+    const transcript = await buildTranscript(i.channel).catch(e => {
+      logErr('Transcript falhou:', e.message);
+      return 'Falha ao gerar o transcript: ' + e.message;
+    });
+    const file = new AttachmentBuilder(Buffer.from(transcript, 'utf8'), { name: 'transcript-' + ticketId + '.txt' });
     await logsCh.send({
       embeds: [new EmbedBuilder()
         .setTitle('Ticket encerrado')
@@ -1240,9 +1269,11 @@ async function menuClose(i, ticketId) {
           { name: 'Motivo', value: clip(row.reason || '-', 1000) }
         )
         .setTimestamp()],
+      files: [file],
       allowedMentions: { parse: [] }
     }).catch(e => logErr('Log de ticket falhou:', e.message));
   }
+
   if (row.opener_id) {
     const user = await client.users.fetch(row.opener_id).catch(() => null);
     if (user) {
@@ -1259,8 +1290,7 @@ async function menuClose(i, ticketId) {
       }).catch(e => logErr('Avaliação não enviada:', e.message));
     }
   }
-  await i.reply({ content: 'Ticket encerrado. O canal será removido em 5 segundos.' });
-  await audit('Tickets', 'Ticket encerrado em #' + i.channel.name + ' por ' + i.user.username);
+
   setTimeout(() => {
     i.channel.delete('Ticket encerrado').catch(e => logErr('Canal de ticket não removido:', e.message));
   }, 5000);
