@@ -602,6 +602,44 @@ async function processActions() {
   }
 }
 
+async function resolveMentions(text) {
+  const userTokens = [...text.matchAll(/\[@(?!&)([^\]\n]{1,64})\]/g)].map(m => m[1].trim());
+  const roleTokens = [...text.matchAll(/\[@&([^\]\n]{1,64})\]/g)].map(m => m[1].trim());
+  const members = userTokens.some(n => !SNOWFLAKE.test(n)) ? await fetchAllRows('members', 'id,name,tag') : [];
+  const roleRows = roleTokens.some(n => !SNOWFLAKE.test(n)) ? await fetchAllRows('roles', 'id,name') : [];
+  const users = new Set();
+  const roles = new Set([...text.matchAll(/<@&(\d{17,20})>/g)].map(m => m[1]));
+  let out = text.replace(/\[@&([^\]\n]{1,64})\]/g, (full, raw) => {
+    const q = raw.trim();
+    let id = null;
+    if (SNOWFLAKE.test(q)) {
+      id = q;
+    } else {
+      const low = q.toLowerCase();
+      const hit = roleRows.find(r => String(r.name || '').toLowerCase() === low);
+      if (hit) id = hit.id;
+    }
+    if (!id) return full;
+    roles.add(id);
+    return '<@&' + id + '>';
+  });
+  out = out.replace(/\[@(?!&)([^\]\n]{1,64})\]/g, (full, raw) => {
+    const q = raw.trim();
+    let id = null;
+    if (SNOWFLAKE.test(q)) {
+      id = q;
+    } else {
+      const low = q.replace(/^@/, '').toLowerCase();
+      const hit = members.find(m => String(m.name || '').toLowerCase() === low || String(m.tag || '').toLowerCase() === '@' + low);
+      if (hit) id = hit.id;
+    }
+    if (!id) return full;
+    users.add(id);
+    return '<@' + id + '>';
+  });
+  return { text: out, users: [...users], roles: [...roles] };
+}
+
 async function processEmbeds() {
   const pending = ok(await db.from('embeds')
     .select('*')
@@ -617,8 +655,10 @@ async function processEmbeds() {
       if (MASS_MENTION.test(content + ' ' + description)) throw new Error('Menções a @everyone e @here não são permitidas.');
       const channel = await api.get(Routes.channel(e.channel_id));
       if (channel.guild_id !== CFG.guildId || !SEND_TYPES.has(channel.type)) throw new Error('Canal inválido para anúncio.');
-      const body = { allowed_mentions: { parse: [] } };
-      if (content) body.content = content;
+      const resolved = await resolveMentions(content);
+      if (resolved.text.length > 2000) throw new Error('Texto com menções passou de 2000 caracteres.');
+      const body = { allowed_mentions: { parse: [], users: resolved.users, roles: resolved.roles } };
+      if (resolved.text) body.content = resolved.text;
       if (title || description || footer) {
         const embed = {};
         if (validHex(e.color)) embed.color = parseInt(e.color.slice(1), 16);
